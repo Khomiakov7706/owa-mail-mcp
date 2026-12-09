@@ -297,6 +297,7 @@
   "cli.settings": "settings: {path}",
   "cli.not_created": " (not created yet)",
   "cli.mailbox_demo": "mailbox:  demo",
+  "cli.mode": "mode:     {value}",
   "cli.server": "server:   {value}",
   "cli.email": "email:    {value}",
   "cli.login": "login:    {value}",

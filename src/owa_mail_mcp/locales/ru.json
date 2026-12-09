@@ -297,6 +297,7 @@
   "cli.settings": "настройки: {path}",
   "cli.not_created": " (ещё не создан)",
   "cli.mailbox_demo": "ящик:     демо",
+  "cli.mode": "режим:    {value}",
   "cli.server": "сервер:   {value}",
   "cli.email": "почта:    {value}",
   "cli.login": "логин:    {value}",

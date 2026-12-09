@@ -167,7 +167,8 @@ def _http_failure(status: int) -> str:
                 "there from this network. If it worked before, the usual cause is being outside the corporate network "
                 "(VPN off or reconnecting): from outside, many companies publish only web mail. Otherwise the server "
                 "address changed. Ask the user to check the VPN; if it is on, ask them to run `owa-mail-mcp diagnose` "
-                "and share the output. Do not retry in a loop.")
+                "and share the output. If the user's web mail works but EWS is closed, they can switch to OWA mode in setup "
+                "(`owa-mail-mcp setup`: Advanced, Sign-in method, Through OWA web mail). Do not retry in a loop.")
     if status == 403:
         return ("Exchange answered HTTP 403 at the EWS address: access to EWS is forbidden for this account or from "
                 "this network. Ask the user to check the VPN or ask their IT department whether EWS is allowed.")

@@ -102,6 +102,7 @@ def status(as_json: bool = False) -> int:
         print(json.dumps({
             "version": __version__,
             "configured": settings.is_configured,
+            "mode": settings.backend,
             "server": settings.server, "email": settings.email, "login": settings.login,
             "password_saved": bool(settings.password),
             "sending_allowed": settings.allow_send,
@@ -120,6 +121,7 @@ def status(as_json: bool = False) -> int:
     if settings.backend == "demo":
         print(t("cli.mailbox_demo", lang))
         return 0
+    print(t("cli.mode", lang, value={"owa": "OWA", "ews": "EWS"}.get(settings.backend, settings.backend)))
     print(t("cli.server", lang, value=settings.server or "-"))
     print(t("cli.email", lang, value=settings.email or "-"))
     print(t("cli.login", lang, value=settings.login or "-"))

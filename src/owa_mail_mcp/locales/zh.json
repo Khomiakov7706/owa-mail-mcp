@@ -297,6 +297,7 @@
   "cli.settings": "设置文件：{path}",
   "cli.not_created": "（尚未创建）",
   "cli.mailbox_demo": "邮箱：  演示",
+  "cli.mode": "模式：{value}",
   "cli.server": "服务器：{value}",
   "cli.email": "邮件：  {value}",
   "cli.login": "登录名：{value}",
