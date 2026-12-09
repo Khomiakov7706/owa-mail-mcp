@@ -20,7 +20,7 @@
   "setup.auth": "Método de inicio de sesión",
   "setup.auth_ntlm": "NTLM — inicio de sesión de Windows (predeterminado)",
   "setup.auth_owa": "A través del correo web OWA (NTLM) — si EWS está cerrado",
-  "setup.auth_owa_hint": "El programa abre el buzón como un navegador abre el correo web. Por ahora lee y busca correo; el envío, los borradores y el calendario llegarán en próximas versiones.",
+  "setup.auth_owa_hint": "El programa abre el buzón como un navegador abre el correo web. Lee, busca y envía correo, guarda borradores y organiza el correo; el calendario llegará en la próxima versión.",
   "setup.proxy": "Proxy",
   "setup.proxy_hint": "Solo hace falta si tu navegador llega al servidor de correo a través de un proxy que no aparece en la configuración del sistema (por ejemplo, uno definido por un script PAC). El proxy del sistema se detecta automáticamente.",
   "setup.test": "Probar conexión",

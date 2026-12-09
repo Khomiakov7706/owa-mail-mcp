@@ -20,7 +20,7 @@
   "setup.auth": "Sign-in method",
   "setup.auth_ntlm": "NTLM — Windows sign-in (default)",
   "setup.auth_owa": "Through OWA web mail (NTLM) — when EWS is closed",
-  "setup.auth_owa_hint": "The program opens the mailbox the way a browser opens web mail. For now it reads and searches mail; sending, drafts and the calendar come in later versions.",
+  "setup.auth_owa_hint": "The program opens the mailbox the way a browser opens web mail. It reads, searches and sends mail, saves drafts and organizes mail; the calendar comes in the next version.",
   "setup.proxy": "Proxy",
   "setup.proxy_hint": "Only needed if your browser reaches the mail server through a proxy that the system settings don't show (for example, one set by a PAC script). The system proxy is picked up automatically.",
   "setup.test": "Test connection",

@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.13.0",
+      "date": "2026-12-09",
+      "notes": {
+        "ru": ["Режим OWA: отправка писем — новых, ответов и пересылки, с вложениями; как и раньше, только после подтверждения в окне", "Режим OWA: черновики, прочитано/непрочитано, флаги, категории и перенос писем в папки"],
+        "en": ["OWA mode: sending email — new messages, replies and forwards, with attachments; as before, only after you confirm in the window", "OWA mode: drafts, read/unread, flags, categories and moving messages to folders"],
+        "zh": ["OWA 模式：发送邮件——新邮件、回复和转发，可带附件；与以前一样，需在窗口中确认后才发送", "OWA 模式：草稿、已读/未读、标记、类别以及将邮件移到文件夹"],
+        "es": ["Modo OWA: envío de correo — mensajes nuevos, respuestas y reenvíos, con adjuntos; como antes, solo después de confirmar en la ventana", "Modo OWA: borradores, leído/no leído, marcas, categorías y mover mensajes a carpetas"]
+      }
+    },
+    {
       "version": "0.12.1",
       "date": "2026-12-09",
       "notes": {

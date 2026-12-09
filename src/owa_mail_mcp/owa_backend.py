@@ -13,9 +13,9 @@ The session: a GET of /owa/ with Windows sign-in (NTLM) or Basic, after which Ex
 `X-OWA-CANARY` cookie. Every service.svc call carries it back in a header of the same name; when it
 expires (HTTP 440/449, or a redirect to the sign-in page) the session signs in again once.
 
-This version reads: whoami, unread count, search, messages, threads, attachments, address book,
-folders. Sending, drafts, organizing and the calendar answer that they are not available in OWA mode
-yet.
+This version reads and searches mail, sends (new messages, replies, forwards, with attachments), saves
+drafts and organizes (read/unread, flags, categories, moving). The calendar answers that it is not
+available in OWA mode yet.
 """
 
 from __future__ import annotations
@@ -950,27 +950,178 @@ class OwaBackend:
         return [{"path": path, "unread": f.get("UnreadCount"), "total": f.get("TotalCount")}
                 for path, f in self._folder_paths() if f.get("FolderClass") in ("IPF.Note", None)]
 
+    # --- MailBackend: sending and drafts ------------------------------------------------------------
+
+    def _ref(self, message_id: str) -> dict:
+        """The ItemId with its ChangeKey, which Exchange wants for replies, forwards and changes."""
+        item = self._fetch(message_id, full=False)
+        ref = item.get("ItemId") or {}
+        out = {"__type": _t("ItemId"), "Id": ref.get("Id") or message_id}
+        if ref.get("ChangeKey"):
+            out["ChangeKey"] = ref["ChangeKey"]
+        return out
+
+    def _compose(self, message: Outgoing, disposition: str, folder: str) -> dict | None:
+        """CreateItem for a new message, a reply or a forward. Returns the created item's ItemId when Exchange gives one."""
+        body = _outgoing_body(message)
+        recipients = {key: _recipients(value) for key, value in
+                      (("ToRecipients", message.to), ("CcRecipients", message.cc), ("BccRecipients", message.bcc)) if value}
+        refers = message.forward_id or message.reply_to_id
+        if refers:
+            # Exchange quotes the original under the new text (and, for a forward, attaches its files), as Outlook does.
+            item = {"__type": _t("ForwardItem" if message.forward_id else "ReplyToItem"), "ReferenceItemId": self._ref(refers),
+                    "NewBodyContent": body, **recipients}
+            if message.subject:
+                item["Subject"] = message.subject
+        else:
+            item = {"__type": _t("Message"), "Subject": message.subject, "Body": body, **recipients}
+        request: dict[str, Any] = {"Items": [item], "MessageDisposition": disposition}
+        if disposition != "SendOnly":
+            request["SavedItemFolderId"] = _target(folder)
+        answer = self._session.call("CreateItem", request)
+        created = [i for i in (_get(answer, "Items", default=[]) or []) if isinstance(i, dict)]
+        ref = created[0].get("ItemId") if created else None
+        return ref if isinstance(ref, dict) and ref.get("Id") else None
+
+    def _attach(self, item: dict, message: Outgoing) -> dict:
+        """Adds the files to a saved item. Returns its ItemId with the ChangeKey after the change."""
+        answer = self._session.call("CreateAttachment", {
+            "ParentItemId": {"__type": _t("ItemId"), "Id": item["Id"], **({"ChangeKey": item["ChangeKey"]} if item.get("ChangeKey") else {})},
+            "Attachments": [{"__type": _t("FileAttachment"), "Name": f.name, "ContentType": f.content_type, "IsInline": False,
+                             "Content": base64.b64encode(f.data).decode("ascii")} for f in message.attachments],
+        })
+        change_key = item.get("ChangeKey")
+        for response in answer.get("_all") or [answer]:
+            for att in _get(response, "Attachments", default=[]) or []:
+                key = _get(att.get("AttachmentId") if isinstance(att, dict) else None, "RootItemChangeKey")
+                if key:
+                    change_key = key
+        return {"Id": item["Id"], "ChangeKey": change_key}
+
+    def send(self, message: Outgoing) -> str | None:
+        if not message.attachments:
+            self._compose(message, "SendAndSaveCopy", "sentitems")
+            return None
+        # With files: saved as a draft, the files added, then sent from there (and moved to Sent Items).
+        draft = self._compose(message, "SaveOnly", "drafts")
+        if draft is None:
+            raise BackendError("Exchange did not return the draft for the message with attachments: nothing was sent. "
+                               "Look in Drafts before trying again.")
+        draft = self._attach(draft, message)
+        try:
+            self._session.call("SendItem", {
+                "ItemIds": [{"__type": _t("ItemId"), "Id": draft["Id"], **({"ChangeKey": draft["ChangeKey"]} if draft.get("ChangeKey") else {})}],
+                "SaveItemToFolder": True,
+                "SavedItemFolderId": _target("sentitems"),
+            })
+        except BackendError as exc:
+            raise BackendError(f"{exc} The message with its attachments is saved in Drafts and was not sent: "
+                               "do not create it again; the user can send it from Drafts.") from exc
+        return None
+
+    def save_draft(self, message: Outgoing) -> str | None:
+        draft = self._compose(message, "SaveOnly", "drafts")
+        if draft is not None and message.attachments:
+            draft = self._attach(draft, message)
+        return draft["Id"] if draft else None
+
+    # --- MailBackend: organizing ----------------------------------------------------------------------
+
+    def _shaped(self, ids: list[str], extra: tuple[str, ...]) -> dict[str, dict]:
+        """GetItem with just the ItemId and these fields, by id; unknown ids are left out."""
+        out: dict[str, dict] = {}
+        for start in range(0, len(ids), 50):
+            answer = self._session.call("GetItem", {"ItemIds": [{"__type": _t("ItemId"), "Id": i} for i in ids[start:start + 50]],
+                                                    "ItemShape": _item_shape("IdOnly", extra)}) if ids[start:start + 50] else {}
+            for response in answer.get("_all") or [answer]:
+                if not isinstance(response, dict) or response.get("ResponseClass") == "Error":
+                    continue
+                for item in _get(response, "Items", default=[]) or []:
+                    item_id = _id(item.get("ItemId")) if isinstance(item, dict) else None
+                    if item_id:
+                        out[item_id] = item
+        return out
+
+    def update_messages(self, message_ids: list[str], *, read: bool | None, flag: str | None,
+                        add_categories: list[str], remove_categories: list[str]) -> int:
+        if flag is not None and flag not in _FLAGS:
+            raise BackendError(f"flag must be one of {', '.join(_FLAGS)}.")
+        found = self._shaped(list(message_ids), ("Categories",) if add_categories or remove_categories else ())
+        if not found:
+            raise BackendError("No message with these message_ids. Take ids from check_mail, search_messages or get_thread.")
+        changes = []
+        for item_id, item in found.items():
+            updates = []
+            if read is not None:
+                updates.append(_set_field("IsRead", {"IsRead": read}))
+            if flag is not None:
+                updates.append(_set_field("Flag", {"Flag": {"__type": _t("FlagType"), "FlagStatus": _FLAGS[flag]}}))
+            if add_categories or remove_categories:
+                current = list(item.get("Categories") or [])
+                drop = {c.lower() for c in remove_categories}
+                wanted = [c for c in current if c.lower() not in drop]
+                wanted += [c for c in add_categories if c.lower() not in {w.lower() for w in wanted}]
+                if wanted:
+                    updates.append(_set_field("Categories", {"Categories": wanted}))
+                else:
+                    updates.append({"__type": _t("DeleteItemField"), "Path": _field("Categories")})
+            if updates:
+                ref = item.get("ItemId") or {}
+                changes.append({"__type": _t("ItemChange"), "Updates": updates,
+                                "ItemId": {"__type": _t("ItemId"), "Id": item_id, **({"ChangeKey": ref["ChangeKey"]} if ref.get("ChangeKey") else {})}})
+        if not changes:
+            return 0
+        answer = self._session.call("UpdateItem", {"ItemChanges": changes, "ConflictResolution": "AlwaysOverwrite",
+                                                   "MessageDisposition": "SaveOnly", "SuppressReadReceipts": True})
+        return sum(1 for r in (answer.get("_all") or [answer]) if isinstance(r, dict) and r.get("ResponseClass", "Success") != "Error")
+
+    def _resolve_folder(self, name: str) -> tuple[str, dict]:
+        """A folder name the tools accept -> (its path for the answer, its FolderId for the request)."""
+        key = " ".join(name.strip().strip("/").split()).lower()
+        if key in _FOLDER_WORDS:
+            well_known = _FOLDER_WORDS[key]
+            known = self._well_known().get(well_known) or {}
+            return known.get("DisplayName") or well_known, _folder_id(well_known)
+        paths = [(path, f) for path, f in self._folder_paths() if f.get("FolderClass") in ("IPF.Note", None)]
+        if key in _ARCHIVE_NAMES:
+            top = [(path, f) for path, f in paths if "/" not in path and path.lower() in _ARCHIVE_NAMES]
+            if not top:
+                raise BackendError("This mailbox has no Archive folder. Use a folder from list_folders, or ask the user to create one.")
+            chosen = top[0]
+        else:
+            exact = [(path, f) for path, f in paths if path.lower() == key]
+            named = [(path, f) for path, f in paths if path.rsplit("/", 1)[-1].lower() == key]
+            if not exact and len(named) != 1:
+                hint = "several folders have this name; give the full path" if named else "no such folder"
+                raise BackendError(f"Folder {name!r}: {hint}. Take a path from list_folders.")
+            chosen = (exact or named)[0]
+        return chosen[0], _folder_id(_id(chosen[1].get("FolderId")) or "")
+
+    def move_messages(self, message_ids: list[str], folder: str) -> tuple[str, list[str]]:
+        path, target = self._resolve_folder(folder)
+        answer = self._session.call("MoveItem", {
+            "ToFolderId": {"__type": _t("TargetFolderId"), "BaseFolderId": target},
+            "ItemIds": [{"__type": _t("ItemId"), "Id": i} for i in message_ids],
+            "ReturnNewItemIds": True,
+        })
+        new_ids = []
+        for response in answer.get("_all") or [answer]:
+            if not isinstance(response, dict) or response.get("ResponseClass") == "Error":
+                continue
+            for item in _get(response, "Items", default=[]) or []:
+                item_id = _id(item.get("ItemId")) if isinstance(item, dict) else None
+                if item_id:
+                    new_ids.append(item_id)
+        return path, new_ids
+
     # --- not yet in OWA mode -----------------------------------------------------------------------
 
     @staticmethod
     def _not_yet(what: str):
         raise BackendError(
-            f"{what} is not available yet when the mailbox is connected through web mail (OWA mode): this version reads "
-            "and searches mail only. Tell the user; they can do it in Outlook or web mail."
+            f"{what} is not available yet when the mailbox is connected through web mail (OWA mode): this version reads, "
+            "searches, sends and organizes mail. Tell the user; they can do it in Outlook or web mail."
         )
-
-    def send(self, message: Outgoing) -> str | None:
-        self._not_yet("Sending email")
-
-    def save_draft(self, message: Outgoing) -> str | None:
-        self._not_yet("Saving drafts")
-
-    def update_messages(self, message_ids: list[str], *, read: bool | None, flag: str | None,
-                        add_categories: list[str], remove_categories: list[str]) -> int:
-        self._not_yet("Marking messages")
-
-    def move_messages(self, message_ids: list[str], folder: str) -> tuple[str, list[str]]:
-        self._not_yet("Moving messages")
 
     def list_events(self, start: datetime, end: datetime, limit: int) -> list[Event]:
         self._not_yet("The calendar")
@@ -993,6 +1144,36 @@ class OwaBackend:
 
     def reschedule_event(self, event_id: str, start: datetime, end: datetime) -> None:
         self._not_yet("The calendar")
+
+
+_FLAGS = {"flagged": "Flagged", "complete": "Complete", "none": "NotFlagged"}
+_FOLDER_WORDS = {
+    "inbox": "inbox", "входящие": "inbox", "sent": "sentitems", "отправленные": "sentitems", "drafts": "drafts", "черновики": "drafts",
+    "deleted": "deleteditems", "trash": "deleteditems", "deleted items": "deleteditems", "удалённые": "deleteditems",
+    "удаленные": "deleteditems", "junk": "junkemail", "spam": "junkemail", "нежелательная почта": "junkemail",
+}
+_ARCHIVE_NAMES = ("archive", "архив")
+
+
+def _recipients(addresses: list[str]) -> list[dict]:
+    return [{"__type": _t("EmailAddress"), "EmailAddress": a} for a in addresses]
+
+
+def _outgoing_body(message: Outgoing) -> dict:
+    """Plain text as is; Markdown as HTML that the server builds itself (formatting.py), never HTML from the agent."""
+    if message.format == "markdown":
+        from .formatting import to_html
+
+        return {"__type": _t("BodyContentType"), "BodyType": "HTML", "Value": to_html(message.body)}
+    return {"__type": _t("BodyContentType"), "BodyType": "Text", "Value": message.body}
+
+
+def _target(folder: str) -> dict:
+    return {"__type": _t("TargetFolderId"), "BaseFolderId": _folder_id(folder)}
+
+
+def _set_field(uri: str, values: dict) -> dict:
+    return {"__type": _t("SetItemField"), "Path": _field(uri), "Item": {"__type": _t("Message"), **values}}
 
 
 def _folders_of(answer: dict) -> list[dict | None]:

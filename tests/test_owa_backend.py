@@ -83,6 +83,11 @@ class FakeOwa(BaseHTTPRequestHandler):
     expire_once = False
     error_page = False
     calls: list = []
+    created: list = []
+    attached: list = []
+    sent: list = []
+    updated: list = []
+    moved: list = []
 
     def log_message(self, *args):
         pass
@@ -196,6 +201,33 @@ class FakeOwa(BaseHTTPRequestHandler):
         self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError", "Attachments": [
             {"Name": "report.txt", "ContentType": "text/plain", "Content": base64.b64encode(REPORT).decode()}]}]))
 
+    def _CreateItem(self, body):
+        type(self).created.append(body)
+        n = len(type(self).created)
+        items = [{"ResponseClass": "Success", "ResponseCode": "NoError",
+                  "Items": [] if body["MessageDisposition"] == "SendAndSaveCopy" else [{"ItemId": {"Id": f"draft-{n}", "ChangeKey": "ck-1"}}]}]
+        self._reply(200, _ok(items))
+
+    def _CreateAttachment(self, body):
+        type(self).attached.append(body)
+        self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError", "Attachments": [
+            {"AttachmentId": {"Id": f"a-{i}", "RootItemId": body["ParentItemId"]["Id"], "RootItemChangeKey": f"ck-{i + 2}"}}]}
+            for i, _ in enumerate(body["Attachments"])]))
+
+    def _SendItem(self, body):
+        type(self).sent.append(body)
+        self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError"}]))
+
+    def _UpdateItem(self, body):
+        type(self).updated.append(body)
+        self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError", "Items": [{"ItemId": c["ItemId"]}]}
+                              for c in body["ItemChanges"]]))
+
+    def _MoveItem(self, body):
+        type(self).moved.append(body)
+        self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError", "Items": [{"ItemId": {"Id": "moved-" + i["Id"]}}]}
+                              for i in body["ItemIds"]]))
+
     def _ResolveNames(self, body):
         self._reply(200, _ok([{"ResponseClass": "Success", "ResponseCode": "NoError", "ResolutionSet": {"Resolutions": [
             {"Mailbox": {"Name": "Анна Смирнова", "EmailAddress": "anna@corp.test"},
@@ -205,6 +237,7 @@ class FakeOwa(BaseHTTPRequestHandler):
 @pytest.fixture
 def owa():
     FakeOwa.canary, FakeOwa.aqs_supported, FakeOwa.expire_once, FakeOwa.error_page, FakeOwa.calls = "canary-1", True, False, False, []
+    FakeOwa.created, FakeOwa.attached, FakeOwa.sent, FakeOwa.updated, FakeOwa.moved = [], [], [], [], []
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOwa)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(FIXTURES / "ews-cert.pem", FIXTURES / "ews-key.pem")
@@ -328,9 +361,91 @@ def test_list_folders_with_paths(owa):
     assert paths["Входящие"]["unread"] == 2
 
 
-def test_sending_is_not_available_yet(owa):
+def test_send_a_new_message(owa):
+    _backend(*owa).send(Outgoing(to=["anna@corp.test"], cc=["maria@corp.test"], subject="Бюджет", body="Привет"))
+    request = FakeOwa.created[-1]
+    assert request["MessageDisposition"] == "SendAndSaveCopy"
+    assert request["SavedItemFolderId"]["BaseFolderId"]["Id"] == "sentitems"
+    item = request["Items"][0]
+    assert item["__type"] == "Message:#Exchange" and item["Subject"] == "Бюджет"
+    assert item["Body"] == {"__type": "BodyContentType:#Exchange", "BodyType": "Text", "Value": "Привет"}
+    assert [r["EmailAddress"] for r in item["ToRecipients"]] == ["anna@corp.test"]
+    assert [r["EmailAddress"] for r in item["CcRecipients"]] == ["maria@corp.test"] and "BccRecipients" not in item
+    assert not FakeOwa.sent
+
+
+def test_markdown_is_sent_as_html_built_here(owa):
+    _backend(*owa).send(Outgoing(to=["anna@corp.test"], subject="x", body="**важно**", format="markdown"))
+    body = FakeOwa.created[-1]["Items"][0]["Body"]
+    assert body["BodyType"] == "HTML" and "<b>важно</b>" in body["Value"]
+
+
+def test_reply_and_forward_refer_to_the_original(owa):
+    b = _backend(*owa)
+    b.send(Outgoing(to=["anna@corp.test"], subject="RE: Бюджет Q4", body="Согласен", reply_to_id="msg-1"))
+    reply = FakeOwa.created[-1]["Items"][0]
+    assert reply["__type"] == "ReplyToItem:#Exchange"
+    assert reply["ReferenceItemId"] == {"__type": "ItemId:#Exchange", "Id": "msg-1", "ChangeKey": "ck"}
+    assert reply["NewBodyContent"]["Value"] == "Согласен"
+    b.send(Outgoing(to=["oleg@corp.test"], subject="FW: Бюджет", body="Смотри", forward_id="msg-1"))
+    assert FakeOwa.created[-1]["Items"][0]["__type"] == "ForwardItem:#Exchange"
+
+
+def test_reply_to_an_unknown_message_sends_nothing(owa):
+    with pytest.raises(BackendError, match="No message with this message_id"):
+        _backend(*owa).send(Outgoing(to=["anna@corp.test"], subject="x", body="y", reply_to_id="nope"))
+    assert not FakeOwa.created
+
+
+def test_attachments_go_through_a_draft(owa):
+    from owa_mail_mcp.outgoing_files import OutgoingFile
+
+    files = [OutgoingFile(name="a.txt", content_type="text/plain", data=b"one", path="/tmp/a.txt"),
+             OutgoingFile(name="b.txt", content_type="text/plain", data=b"two", path="/tmp/b.txt")]
+    _backend(*owa).send(Outgoing(to=["anna@corp.test"], subject="Файлы", body="Во вложении", attachments=files))
+    assert FakeOwa.created[-1]["MessageDisposition"] == "SaveOnly"
+    assert FakeOwa.created[-1]["SavedItemFolderId"]["BaseFolderId"]["Id"] == "drafts"
+    attached = FakeOwa.attached[-1]
+    assert attached["ParentItemId"]["Id"] == "draft-1"
+    assert [base64.b64decode(a["Content"]) for a in attached["Attachments"]] == [b"one", b"two"]
+    sent = FakeOwa.sent[-1]
+    assert sent["ItemIds"][0] == {"__type": "ItemId:#Exchange", "Id": "draft-1", "ChangeKey": "ck-3"}
+    assert sent["SaveItemToFolder"] is True and sent["SavedItemFolderId"]["BaseFolderId"]["Id"] == "sentitems"
+
+
+def test_save_draft(owa):
+    draft_id = _backend(*owa).save_draft(Outgoing(to=["anna@corp.test"], subject="Черновик", body="..."))
+    assert draft_id == "draft-1"
+    assert FakeOwa.created[-1]["MessageDisposition"] == "SaveOnly" and not FakeOwa.sent
+
+
+def test_mark_read_flag_and_categories(owa):
+    changed = _backend(*owa).update_messages(["msg-1", "msg-2"], read=True, flag="flagged", add_categories=["Важно"], remove_categories=[])
+    assert changed == 2
+    change = FakeOwa.updated[-1]["ItemChanges"][0]
+    fields = {u["Path"]["FieldURI"]: u for u in change["Updates"]}
+    assert fields["IsRead"]["Item"]["IsRead"] is True
+    assert fields["Flag"]["Item"]["Flag"]["FlagStatus"] == "Flagged"
+    assert fields["Categories"]["Item"]["Categories"] == ["Важно"]
+
+
+def test_move_to_a_folder_by_path_and_by_word(owa):
+    b = _backend(*owa)
+    path, new_ids = b.move_messages(["msg-2"], "Входящие/Проекты")
+    assert path == "Входящие/Проекты" and new_ids == ["moved-msg-2"]
+    assert FakeOwa.moved[-1]["ToFolderId"]["BaseFolderId"] == {"__type": "FolderId:#Exchange", "Id": "proj-id"}
+    path, _ = b.move_messages(["msg-3"], "deleted")
+    assert path == "Удалённые"
+    assert FakeOwa.moved[-1]["ToFolderId"]["BaseFolderId"]["Id"] == "deleteditems"
+    with pytest.raises(BackendError, match="no such folder"):
+        b.move_messages(["msg-3"], "Нет такой")
+
+
+def test_calendar_is_not_available_yet(owa):
+    from datetime import datetime, timezone
+
     with pytest.raises(BackendError, match="not available yet"):
-        _backend(*owa).send(Outgoing(to=["anna@corp.test"], subject="x", body="y"))
+        _backend(*owa).list_events(datetime.now(timezone.utc), datetime.now(timezone.utc), 10)
 
 
 def test_make_backend_and_setup_map_owa(tmp_path, monkeypatch):

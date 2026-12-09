@@ -20,7 +20,7 @@
   "setup.auth": "登录方式",
   "setup.auth_ntlm": "NTLM — Windows 登录（默认）",
   "setup.auth_owa": "通过网页版邮箱 OWA（NTLM）— 当 EWS 不可用时",
-  "setup.auth_owa_hint": "程序以浏览器打开网页版邮箱的方式访问邮箱。目前可读取和搜索邮件；发送、草稿和日历将在后续版本提供。",
+  "setup.auth_owa_hint": "程序以浏览器打开网页版邮箱的方式访问邮箱。可读取、搜索和发送邮件，保存草稿并整理邮件；日历将在下一版本提供。",
   "setup.proxy": "代理",
   "setup.proxy_hint": "仅当浏览器通过系统设置中看不到的代理访问邮件服务器时才需要填写（例如由 PAC 脚本指定的代理）。系统代理会被自动使用。",
   "setup.test": "测试连接",
