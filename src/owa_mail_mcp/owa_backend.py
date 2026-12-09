@@ -45,13 +45,43 @@ _SCAN_CAP = 500
 _PAGE = 100
 _MAX_FOLDERS = 40
 _FOLDER_CACHE_SECONDS = 600
-_SIGN_IN_PAGES = ("/owa/auth/logon.aspx", "/owa/auth.owa", "/adfs/", "errorfe.aspx")
+_SIGN_IN_PAGES = ("/owa/auth/logon.aspx", "/owa/auth.owa", "/adfs/")
+_ERROR_PAGE = "errorfe.aspx"
+_COOLDOWN = 120
+"""Seconds without new sign-in attempts after Exchange refused one with a server error (e.g. too many sessions)."""
 _WELL_KNOWN = {"inbox": "inbox", "sent": "sentitems"}
 _SKIPPED = ("deleteditems", "junkemail", "drafts", "outbox")
 
 
 class CertificateProblem(BackendError):
     """The server's certificate is not trusted by the system or no longer matches the trusted one."""
+
+
+class OwaServerError(BackendError):
+    """Exchange sent its error page (errorfe.aspx) instead of web mail: `owa_error` and `inner` name the cause."""
+
+    def __init__(self, message: str, owa_error: str = "", inner: str = "") -> None:
+        super().__init__(message)
+        self.owa_error = owa_error
+        self.inner = inner
+
+
+def server_error(location: str) -> OwaServerError:
+    """The error page's address carries the reason: owaError, inex (inner exception), httpCode."""
+    from urllib.parse import parse_qs
+
+    query = parse_qs(urlparse(location).query)
+    owa_error = (query.get("owaError") or [""])[0]
+    inner = (query.get("inex") or [""])[0]
+    code = (query.get("httpCode") or [""])[0]
+    reason = " / ".join(x.rsplit(".", 1)[-1] for x in (owa_error, inner) if x) or "unknown"
+    if "SessionLimit" in inner or "TooManyObjectsOpened" in owa_error:
+        return OwaServerError(
+            "Exchange refused to open the mailbox: too many sessions are open to it (" + reason + "). This is a limit on "
+            "the mailbox server, not a password problem. Open sessions expire by themselves; wait 15-30 minutes and try "
+            "once. Close web mail tabs and other mail programs you do not need; if it keeps happening, ask IT to reset "
+            "the mailbox sessions. Do not retry in a loop.", owa_error, inner)
+    return OwaServerError(f"Exchange web mail reported a server error (HTTP {code or '?'}: {reason}). Try again later.", owa_error, inner)
 
 
 class OwaCallFailed(BackendError):
@@ -185,6 +215,8 @@ class OwaSession:
         self._lock = threading.RLock()
         self.trace: list[str] = []
         """What the sign-in saw, step by step: for the connection test's diagnosis."""
+        self.failure: tuple[float, BackendError] | None = None
+        """The last sign-in refused by Exchange with a server error, and when: no new attempt for _COOLDOWN seconds."""
 
     # --- transport -----------------------------------------------------------------------------
 
@@ -214,48 +246,68 @@ class OwaSession:
         location = (resp.headers.get("Location") or "").lower()
         return resp.status_code in (301, 302, 303, 307, 308) and any(p in location for p in _SIGN_IN_PAGES)
 
+    @staticmethod
+    def _to_error_page(resp: requests.Response) -> bool:
+        return resp.status_code in (301, 302, 303, 307, 308) and _ERROR_PAGE in (resp.headers.get("Location") or "").lower()
+
     def sign_in(self) -> None:
-        """GET /owa/ with the credentials, following redirects on the same host, until the canary is set."""
+        """GET /owa/ with the credentials, following redirects on the same host, until the canary is set.
+
+        The cookies are kept between sign-ins: Exchange then goes on with the same web mail session instead of
+        opening a new one on the mailbox each time (a mailbox takes only so many)."""
         with self._lock:
-            self.trace = []
-            self.canary = None
-            path = "/owa/"
-            for _ in range(6):
-                resp = self._send("GET", path, timeout=30)
-                resp.content  # noqa: B018 — read it all, so the connection goes back to the pool
-                self.trace.append(f"GET {path}: HTTP {resp.status_code}" + (f" → {resp.headers.get('Location')}" if resp.headers.get("Location") else ""))
-                if resp.status_code == 401:
-                    raise AuthenticationError(
-                        "Exchange web mail rejected the credentials. Calls to Exchange are paused so a wrong password "
-                        "cannot lock the account. Ask the user to re-enter the password in OWA Mail MCP setup (`owa-mail-mcp setup`)."
-                    )
-                if self._to_sign_in_page(resp):
-                    raise BackendError(
-                        "This web mail signs in through a web form (" + (resp.headers.get("Location") or "") + "), not with "
-                        "Windows sign-in: OWA mode does not support form sign-in yet."
-                    )
-                location = resp.headers.get("Location")
-                if resp.status_code in (301, 302, 303, 307, 308) and location:
-                    target = urlparse(location if "://" in location else self.base + location)
-                    if target.hostname and target.hostname.lower() != urlparse(self.base).hostname:
-                        raise BackendError(f"Web mail redirects to another server ({target.hostname}): OWA mode cannot follow it.")
-                    path = target.path + (f"?{target.query}" if target.query else "")
-                    continue
-                if resp.status_code == 404:
-                    raise BackendError(f"Web mail answered HTTP 404 at {self.base}/owa/: check the server address.")
-                if resp.status_code >= 400:
-                    raise BackendError(f"Web mail answered HTTP {resp.status_code} at {self.base}{path}.")
-                break
+            if self.failure and time.monotonic() - self.failure[0] < _COOLDOWN:
+                raise self.failure[1]
+            try:
+                self._sign_in()
+                self.failure = None
+            except OwaServerError as exc:
+                self.failure = (time.monotonic(), exc)
+                raise
+
+    def _sign_in(self) -> None:
+        self.signed_in = False
+        self.trace = []
+        self.canary = None
+        path = "/owa/"
+        for _ in range(6):
+            resp = self._send("GET", path, timeout=30)
+            resp.content  # noqa: B018 — read it all, so the connection goes back to the pool
+            self.trace.append(f"GET {path}: HTTP {resp.status_code}" + (f" → {resp.headers.get('Location')}" if resp.headers.get("Location") else ""))
+            if resp.status_code == 401:
+                raise AuthenticationError(
+                    "Exchange web mail rejected the credentials. Calls to Exchange are paused so a wrong password "
+                    "cannot lock the account. Ask the user to re-enter the password in OWA Mail MCP setup (`owa-mail-mcp setup`)."
+                )
+            if self._to_error_page(resp):
+                raise server_error(resp.headers.get("Location") or "")
+            if self._to_sign_in_page(resp):
+                raise BackendError(
+                    "This web mail signs in through a web form (" + (resp.headers.get("Location") or "") + "), not with "
+                    "Windows sign-in: OWA mode does not support form sign-in yet."
+                )
+            location = resp.headers.get("Location")
+            if resp.status_code in (301, 302, 303, 307, 308) and location:
+                target = urlparse(location if "://" in location else self.base + location)
+                if target.hostname and target.hostname.lower() != urlparse(self.base).hostname:
+                    raise BackendError(f"Web mail redirects to another server ({target.hostname}): OWA mode cannot follow it.")
+                path = target.path + (f"?{target.query}" if target.query else "")
+                continue
+            if resp.status_code == 404:
+                raise BackendError(f"Web mail answered HTTP 404 at {self.base}/owa/: check the server address.")
+            if resp.status_code >= 400:
+                raise BackendError(f"Web mail answered HTTP {resp.status_code} at {self.base}{path}.")
+            break
+        self.canary = self._canary_cookie()
+        if not self.canary:
+            # Some versions set the canary only on the first service.svc call: one that fails is fine.
+            resp = self._send("POST", "/owa/service.svc?action=GetOwaUserConfiguration", data="{}",
+                              headers=self._headers("GetOwaUserConfiguration"), timeout=30)
+            resp.content  # noqa: B018
             self.canary = self._canary_cookie()
-            if not self.canary:
-                # Some versions set the canary only on the first service.svc call: one that fails is fine.
-                resp = self._send("POST", "/owa/service.svc?action=GetOwaUserConfiguration", data="{}",
-                                  headers=self._headers("GetOwaUserConfiguration"), timeout=30)
-                resp.content  # noqa: B018
-                self.canary = self._canary_cookie()
-                self.trace.append(f"service.svc GetOwaUserConfiguration: HTTP {resp.status_code}")
-            self.trace.append("canary: " + ("received" if self.canary else "none"))
-            self.signed_in = True
+            self.trace.append(f"service.svc GetOwaUserConfiguration: HTTP {resp.status_code}")
+        self.trace.append("canary: " + ("received" if self.canary else "none"))
+        self.signed_in = True
 
     def _headers(self, action: str) -> dict[str, str]:
         headers = {
@@ -290,6 +342,8 @@ class OwaSession:
                 fresh = self._canary_cookie()
                 if fresh:
                     self.canary = fresh
+                if self._to_error_page(resp):
+                    raise server_error(resp.headers.get("Location") or "")
                 expired = resp.status_code in (440, 449) or self._to_sign_in_page(resp)
                 if expired and attempt == 0:
                     resp.content  # noqa: B018
@@ -332,6 +386,17 @@ class OwaSession:
                 return {**first, "_all": items}
         return body if isinstance(body, dict) else {}
 
+    def close(self) -> None:
+        """Signs out, so the session stops counting against the mailbox's limit right away."""
+        with self._lock:
+            if not self.signed_in:
+                return
+            self.signed_in = False
+            try:
+                self._send("GET", "/owa/logoff.owa", timeout=5).close()
+            except BackendError:
+                pass
+
     def download(self, attachment_id: str) -> requests.Response:
         """The file the way the OWA page downloads it, for servers whose GetAttachment leaves out the content."""
         with self._lock:
@@ -341,6 +406,35 @@ class OwaSession:
             if self.canary:
                 path += f"&X-OWA-CANARY={quote(self.canary, safe='')}"
             return self._send("GET", path, stream=True)
+
+
+_SESSIONS: dict[tuple, OwaSession] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def shared_session(settings: Settings) -> OwaSession:
+    """One session per server and login in this process: the connection test, its diagnosis and the agent's calls
+    reuse it instead of each signing in anew."""
+    key = (owa_base(settings.server or ""), settings.login, settings.password, settings.auth_type, settings.proxy)
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(key)
+        if session is None:
+            for old_key in [k for k in _SESSIONS if k[:2] == key[:2]]:  # same mailbox, other password or settings
+                _SESSIONS.pop(old_key).close()
+            session = _SESSIONS[key] = OwaSession(settings)
+        else:
+            apply_transport_settings(settings)
+        return session
+
+
+def _close_all() -> None:
+    for session in list(_SESSIONS.values()):
+        session.close()
+
+
+import atexit  # noqa: E402
+
+atexit.register(_close_all)
 
 
 def _auth(settings: Settings):
@@ -397,12 +491,12 @@ def _aqs_value(value: str) -> str:
 class OwaBackend:
     name = "owa"
 
-    def __init__(self, settings: Settings, session_factory: Callable[[Settings], OwaSession] = OwaSession) -> None:
+    def __init__(self, settings: Settings, session_factory: Callable[[Settings], OwaSession] | None = None) -> None:
         missing = [n for n, v in (("OWA_MAIL_SERVER", settings.server), ("OWA_MAIL_EMAIL", settings.email), ("password", settings.password)) if not v]
         if missing:
             raise BackendError("OWA Mail MCP is not connected to a mailbox yet (missing: " + ", ".join(missing) + ").")
         self._settings = settings
-        self._session = session_factory(settings)
+        self._session = (session_factory or shared_session)(settings)
         self._folders: dict[str, tuple[float, Any]] = {}
         self._extra_ok = True
         """The server takes the additional item fields we ask for; off after it refused them once."""

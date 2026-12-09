@@ -181,6 +181,7 @@
   "diag.owa_works": "El correo web OWA funciona: el inicio de sesión y las solicitudes de correo pasan.",
   "diag.owa_signin_failed": "No se pudo iniciar sesión en el correo web OWA: {error}",
   "diag.owa_call_failed": "Se inició sesión en el correo web, pero el servidor no ejecutó la solicitud de correo: {error}",
+  "diag.owa_session_limit": "Exchange no abrió el buzón: tiene demasiadas sesiones abiertas (MapiExceptionSessionLimit). Es un límite del servidor de correo; la contraseña está bien. Las sesiones antiguas se cierran solas: espera 15–30 minutos y comprueba una vez. Cierra pestañas de correo web y programas de correo que sobren; si se repite, pide a TI que restablezca las sesiones del buzón.",
   "diag.forbidden": "El acceso a EWS está prohibido (HTTP 403): los administradores han cerrado EWS para tu cuenta o desde fuera de la red. Prueba con la VPN o pregunta a TI.",
   "diag.wrong_auth": "EWS no acepta el método de inicio de sesión seleccionado ({auth}). El servidor ofrece: {offered}. Cambia el «Método de inicio de sesión» en «Avanzado».",
   "diag.bad_credentials": "EWS existe, pero no aceptó el usuario y la contraseña. Compruébalos; con el inicio de sesión de Windows, el usuario se escribe como DOMAIN\\login.",

@@ -48,6 +48,8 @@ def _msg(mid, folder, subject, name, email, when, read, text, conv="conv-1", att
 
 
 REPORT = b"quarterly numbers"
+ERRORFE = ("/owa/auth/errorfe.aspx?httpCode=500&owaError=Microsoft.Exchange.Data.Storage.TooManyObjectsOpenedException"
+           "&inex=Microsoft.Mapi.MapiExceptionSessionLimit&fe=EXCHAP409P")
 MESSAGES = [
     _msg("msg-1", "inbox-id", "RE: Бюджет Q4", "Анна Смирнова", "anna@corp.test", "2026-10-15T08:00:00Z", False, "Ок, ставлю встречу на четверг.",
          attachments=[{"__type": "FileAttachment:#Exchange", "AttachmentId": {"Id": "att-1"}, "Name": "report.txt",
@@ -79,6 +81,7 @@ class FakeOwa(BaseHTTPRequestHandler):
     canary = "canary-1"
     aqs_supported = True
     expire_once = False
+    error_page = False
     calls: list = []
 
     def log_message(self, *args):
@@ -110,6 +113,10 @@ class FakeOwa(BaseHTTPRequestHandler):
             self.wfile.write(REPORT)
             return
         if self.path == "/owa/":
+            type(self).calls.append(("GET /owa/", None))
+            if type(self).error_page:
+                self._reply(302, headers=[("Location", ERRORFE)])
+                return
             self._reply(200, {}, headers=[("Set-Cookie", f"X-OWA-CANARY={type(self).canary}; path=/")])
             return
         self._reply(404)
@@ -197,7 +204,7 @@ class FakeOwa(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def owa():
-    FakeOwa.canary, FakeOwa.aqs_supported, FakeOwa.expire_once, FakeOwa.calls = "canary-1", True, False, []
+    FakeOwa.canary, FakeOwa.aqs_supported, FakeOwa.expire_once, FakeOwa.error_page, FakeOwa.calls = "canary-1", True, False, False, []
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOwa)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(FIXTURES / "ews-cert.pem", FIXTURES / "ews-key.pem")
@@ -352,3 +359,31 @@ def test_diagnosis_in_owa_mode(owa):
     assert "canary: received" in report.text() and "unread 2" in report.text()
     bad = diagnose_owa(Settings(**{**settings.__dict__, "password": "wrong"}), lang="en")
     assert bad.summary.startswith("Could not sign in")
+
+
+def _sign_ins():
+    return sum(1 for a, _ in FakeOwa.calls if a == "GET /owa/")
+
+
+def test_too_many_sessions_is_reported_and_not_retried(owa):
+    from owa_mail_mcp.diagnose import diagnose_owa
+    from owa_mail_mcp.owa_backend import OwaServerError
+
+    FakeOwa.error_page = True
+    port, fingerprint = owa
+    b = _backend(port, fingerprint)
+    with pytest.raises(OwaServerError, match="too many sessions"):
+        b.unread_count()
+    with pytest.raises(OwaServerError):
+        b.search(SearchQuery(folder="inbox", limit=3))
+    report = diagnose_owa(b._settings, lang="ru")
+    assert report.summary.startswith("Exchange не открыл ящик")
+    assert "errorfe.aspx" in report.text()
+    assert _sign_ins() == 1  # the cooldown and the shared session: one attempt in all
+
+
+def test_backends_share_one_signed_in_session(owa):
+    port, fingerprint = owa
+    _backend(port, fingerprint).unread_count()
+    _backend(port, fingerprint).unread_count()
+    assert _sign_ins() == 1

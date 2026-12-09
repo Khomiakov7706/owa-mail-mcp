@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.12.1",
+      "date": "2026-12-09",
+      "notes": {
+        "ru": ["Режим OWA: программа держит одну сессию веб-почты и не открывает новую при каждой проверке", "Если у ящика открыто слишком много сессий, программа объясняет это и не повторяет вход 2 минуты"],
+        "en": ["OWA mode: one web mail session is kept instead of a new one for every check", "When the mailbox has too many open sessions, the program says so and does not sign in again for 2 minutes"],
+        "zh": ["OWA 模式：程序保持一个网页邮箱会话，不再每次检查都新开会话", "当邮箱打开的会话过多时，程序会说明原因，并在 2 分钟内不再重新登录"],
+        "es": ["Modo OWA: se mantiene una sola sesión de correo web en lugar de abrir una nueva en cada comprobación", "Si el buzón tiene demasiadas sesiones abiertas, el programa lo explica y no vuelve a iniciar sesión durante 2 minutos"]
+      }
+    },
+    {
       "version": "0.12.0",
       "date": "2026-12-09",
       "notes": {

@@ -259,9 +259,16 @@ def diagnose_owa(settings: Settings, lang: str | None = None) -> Diagnosis:
         backend = OwaBackend(settings)
     except BackendError as exc:
         return Diagnosis(summary=t("diag.owa_signin_failed", lang, error=str(exc)), probes=[], route=lines)
+    from .owa_backend import OwaServerError
+
     session = backend.session
     try:
-        session.sign_in()
+        if not session.signed_in:  # the connection test's session: no second sign-in (each one may open a mailbox session)
+            session.sign_in()
+    except OwaServerError as exc:
+        if "SessionLimit" in exc.inner or "TooManyObjectsOpened" in exc.owa_error:
+            return Diagnosis(summary=t("diag.owa_session_limit", lang), probes=[], route=lines + session.trace)
+        return Diagnosis(summary=t("diag.owa_signin_failed", lang, error=str(exc)), probes=[], route=lines + session.trace)
     except BackendError as exc:
         return Diagnosis(summary=t("diag.owa_signin_failed", lang, error=str(exc)), probes=[], route=lines + session.trace)
     try:

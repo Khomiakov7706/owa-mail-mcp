@@ -181,6 +181,7 @@
   "diag.owa_works": "网页版邮箱 OWA 正常：登录和邮件请求均成功。",
   "diag.owa_signin_failed": "无法登录网页版邮箱 OWA：{error}",
   "diag.owa_call_failed": "已登录网页版邮箱，但服务器未执行邮件请求：{error}",
+  "diag.owa_session_limit": "Exchange 未能打开邮箱：该邮箱打开的会话过多（MapiExceptionSessionLimit）。这是邮件服务器的限制，密码没有问题。旧会话会自动关闭：请等待 15–30 分钟后再检查一次。关闭多余的网页邮箱标签页和邮件程序；如果反复出现，请让 IT 重置邮箱会话。",
   "diag.forbidden": "禁止访问 EWS（HTTP 403）：管理员已为你的帐户或从外网关闭了 EWS。请通过 VPN 重试或询问 IT 部门。",
   "diag.wrong_auth": "EWS 不接受所选的登录方式（{auth}）。服务器支持：{offered}。请在「高级」中更改「登录方式」。",
   "diag.bad_credentials": "EWS 存在，但未接受该登录名和密码。请检查；如使用 Windows 登录，登录名应写作 DOMAIN\\login。",
