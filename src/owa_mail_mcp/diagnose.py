@@ -246,6 +246,31 @@ def diagnose(settings: Settings, ews_url: str, lang: str | None = None) -> Diagn
     return Diagnosis(summary=explain(anonymous, signed_in, owa, settings, warmed, lang=lang, route=route), probes=probes, route=route.lines(lang))
 
 
+def diagnose_owa(settings: Settings, lang: str | None = None) -> Diagnosis:
+    """OWA mode: sign in to web mail, then one mail request (the Inbox), step by step."""
+    from .backend import BackendError
+    from .owa_backend import OwaBackend
+
+    lang = lang or current_language(settings)
+    host, _ = host_port(settings.server or "")
+    route = route_to(host, settings)
+    lines = route.lines(lang)
+    try:
+        backend = OwaBackend(settings)
+    except BackendError as exc:
+        return Diagnosis(summary=t("diag.owa_signin_failed", lang, error=str(exc)), probes=[], route=lines)
+    session = backend.session
+    try:
+        session.sign_in()
+    except BackendError as exc:
+        return Diagnosis(summary=t("diag.owa_signin_failed", lang, error=str(exc)), probes=[], route=lines + session.trace)
+    try:
+        unread = backend.unread_count()
+    except BackendError as exc:
+        return Diagnosis(summary=t("diag.owa_call_failed", lang, error=str(exc)), probes=[], route=lines + session.trace)
+    return Diagnosis(summary=t("diag.owa_works", lang), probes=[], route=lines + session.trace + [f"GetFolder inbox: unread {unread}"])
+
+
 def _looks_like_login(p: Probe) -> bool:
     hay = " ".join([*p.redirects, p.title or "", p.stopped_at_foreign_host or ""]).lower()
     return any(k in hay for k in ("logon.aspx", "/adfs/", "login", "sso", "auth.owa", "signin", "вход", "portal"))
@@ -289,8 +314,9 @@ def explain(anonymous: Probe, signed_in: Probe | None, owa: Probe, settings: Set
             or (t("diag.where_page", lang, title=ews.title) if ews.title else t("diag.where_login", lang))
         return t("diag.gateway", lang, where=where)
     if ews.status == 404:
-        tail = " " + t("diag.owa_alive", lang) if _owa_alive(owa) else ""
-        return t("diag.not_found", lang) + tail + " " + t("diag.not_found_tail", lang)
+        if _owa_alive(owa):
+            return " ".join((t("diag.not_found", lang), t("diag.owa_alive", lang), t("diag.not_found_tail", lang), t("diag.try_owa", lang)))
+        return t("diag.not_found", lang) + " " + t("diag.not_found_tail", lang)
     if ews.status == 403:
         return t("diag.forbidden", lang)
     if ews.status == 401:

@@ -5,7 +5,7 @@
   owa-mail-mcp serve      the stdio MCP server
   owa-mail-mcp check      tests the saved connection
   owa-mail-mcp status     version, where the settings are, whether the setup is complete (exit 0) or not (exit 2)
-  owa-mail-mcp diagnose   shows what the server answers on the EWS and OWA addresses
+  owa-mail-mcp diagnose   shows what the server answers on the EWS and OWA addresses (in OWA mode: sign-in and a mail request)
   owa-mail-mcp connect C  adds the server to an MCP client (claude-code, codex, claude-desktop, cursor, opencode, kilo)
 
 For agents installing this on the user's behalf: `status --json`, `connect --list`, and `setup --server/--email`
@@ -34,7 +34,11 @@ def make_backend(settings: Settings) -> MailBackend:
         from .ews_backend import EWSBackend
 
         return EWSBackend(settings)
-    raise BackendError(f"Unknown OWA_MAIL_BACKEND {settings.backend!r}: use `ews` or `demo`.")
+    if settings.backend == "owa":
+        from .owa_backend import OwaBackend
+
+        return OwaBackend(settings)
+    raise BackendError(f"Unknown OWA_MAIL_BACKEND {settings.backend!r}: use `ews`, `owa` or `demo`.")
 
 
 class _SetupLauncher:
@@ -175,15 +179,18 @@ def prefill(server: str | None, email: str | None, username: str | None) -> None
 
 
 def diagnose_cmd() -> int:
-    from .diagnose import diagnose
-    from .ews_backend import ews_endpoint
-
+    from .diagnose import diagnose, diagnose_owa
     from .i18n import t
 
     settings = Settings.load()
     if not settings.server:
         print(t("cli.not_set_up"), file=sys.stderr)
         return 1
+    if settings.backend == "owa":
+        print(diagnose_owa(settings).text())
+        return 0
+    from .ews_backend import ews_endpoint
+
     print(diagnose(settings, ews_endpoint(settings.server)).text())
     return 0
 

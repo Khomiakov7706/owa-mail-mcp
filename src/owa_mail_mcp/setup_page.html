@@ -131,7 +131,9 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 2
         <option value="ntlm">{{t:setup.auth_ntlm}}</option>
         <option value="basic">Basic</option>
         <option value="kerberos">Kerberos</option>
+        <option value="owa">{{t:setup.auth_owa}}</option>
       </select>
+      <div class="hint" id="auth-owa-hint" hidden>{{t:setup.auth_owa_hint}}</div>
       <label for="proxy">{{t:setup.proxy}}</label>
       <input type="text" id="proxy" placeholder="proxy.company.com:3128" autocomplete="off" spellcheck="false">
       <div class="hint">{{t:setup.proxy_hint}}</div>
@@ -306,6 +308,8 @@ function fillForm(s) {
   $("agents").replaceChildren(...(s.known_agents || []).map(a => el("option", { value: a })));
   $("server").value = s.account.server; $("email").value = s.account.email; $("username").value = s.account.username;
   $("auth").value = s.account.auth_type || "ntlm";
+  showAuthHint();
+  if ($("auth").value !== "ntlm") $("auth").closest("details").open = true;
   $("proxy").value = s.account.proxy || "";
   if (s.account.proxy) document.querySelector("details").open = true;
   $("password").placeholder = s.password_stored ? T("password_placeholder_stored") : "";
@@ -476,6 +480,8 @@ async function refresh(fill) {
 
 $("test").addEventListener("click", runTest);
 $("save").addEventListener("click", saveAccount);
+function showAuthHint() { $("auth-owa-hint").hidden = $("auth").value !== "owa"; }
+$("auth").addEventListener("change", showAuthHint);
 for (const id of ["server", "email", "username", "password", "auth", "proxy"]) $(id).addEventListener("input", () => { $("save").disabled = accountKey() !== testedKey; });
 $("allow-send").addEventListener("change", saveAccessSoon);
 $("allow-calendar").addEventListener("change", saveAccessSoon);

@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.12.0",
+      "date": "2026-12-09",
+      "notes": {
+        "ru": ["Новый способ входа «Через веб-почту OWA»: для серверов, где EWS закрыт, а веб-почта работает", "В этом режиме пока можно читать и искать письма, открывать ветки, вложения и адресную книгу; отправка, черновики и календарь появятся позже", "Если EWS отвечает 404, проверка подключения предлагает попробовать этот режим"],
+        "en": ["New sign-in method, Through OWA web mail: for servers where EWS is closed but web mail works", "In this mode you can read and search mail, open threads, attachments and the address book; sending, drafts and the calendar come later", "When EWS answers 404, the connection test suggests trying this mode"],
+        "zh": ["新增登录方式“通过网页版邮箱 OWA”：适用于 EWS 不可用但网页版邮箱可用的服务器", "此模式目前可读取和搜索邮件、打开会话、附件和通讯录；发送、草稿和日历稍后提供", "当 EWS 返回 404 时，连接测试会建议尝试此模式"],
+        "es": ["Nuevo método de inicio de sesión, A través del correo web OWA: para servidores donde EWS está cerrado pero el correo web funciona", "En este modo puedes leer y buscar correo, abrir hilos, adjuntos y la libreta de direcciones; el envío, los borradores y el calendario llegarán después", "Cuando EWS responde 404, la prueba de conexión sugiere probar este modo"]
+      }
+    },
+    {
       "version": "0.11.0",
       "date": "2026-11-17",
       "notes": {

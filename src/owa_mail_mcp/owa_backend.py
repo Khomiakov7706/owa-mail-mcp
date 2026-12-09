@@ -1,0 +1,930 @@
+"""Mail through OWA's own web interface (`/owa/service.svc`), for servers where EWS is not published.
+
+Outlook on the web talks to Exchange through `service.svc`: JSON versions of the EWS operations
+(FindItem, GetItem, GetFolder, ...), behind the same Windows sign-in as the web mail page. Where a
+front end publishes /owa/ but answers 404 on /EWS/, this is the way in.
+
+Unlike EWS this interface is not documented and changes between Exchange versions, so the code is
+tolerant: field names are read with fallbacks, optional request parts are dropped and retried when
+the server refuses them, and searches that the server cannot run are done here, over the newest
+messages.
+
+The session: a GET of /owa/ with Windows sign-in (NTLM) or Basic, after which Exchange sets the
+`X-OWA-CANARY` cookie. Every service.svc call carries it back in a header of the same name; when it
+expires (HTTP 440/449, or a redirect to the sign-in page) the session signs in again once.
+
+This version reads: whoami, unread count, search, messages, threads, attachments, address book,
+folders. Sending, drafts, organizing and the calendar answer that they are not available in OWA mode
+yet.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable
+from urllib.parse import quote, urlparse
+
+import requests
+
+from .attachments import MAX_BYTES
+from .backend import AttachmentData, AuthenticationError, BackendError, FolderScope, SearchQuery, SearchResult, pick_attachment
+from .config import Settings
+from .models import Event, Message, MessageSummary, Outgoing, Person
+from .text import html_to_text, normalize_whitespace, preview
+from .tls import PinningAdapter, apply_transport_settings, host_port
+
+log = logging.getLogger(__name__)
+
+_SCAN_CAP = 500
+_PAGE = 100
+_MAX_FOLDERS = 40
+_FOLDER_CACHE_SECONDS = 600
+_SIGN_IN_PAGES = ("/owa/auth/logon.aspx", "/owa/auth.owa", "/adfs/", "errorfe.aspx")
+_WELL_KNOWN = {"inbox": "inbox", "sent": "sentitems"}
+_SKIPPED = ("deleteditems", "junkemail", "drafts", "outbox")
+
+
+class CertificateProblem(BackendError):
+    """The server's certificate is not trusted by the system or no longer matches the trusted one."""
+
+
+class OwaCallFailed(BackendError):
+    """service.svc answered, but with an error: `status` is the HTTP status, `code` Exchange's ResponseCode."""
+
+    def __init__(self, message: str, status: int | None = None, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def owa_base(server: str) -> str:
+    """`mail.company.com`, `https://mail.company.com/owa/` or an EWS URL -> `https://mail.company.com`."""
+    raw = server.strip()
+    if "://" not in raw:
+        raw = "https://" + raw
+    if urlparse(raw).scheme != "https":
+        raise BackendError("The server must use https: credentials are never sent over plain http.")
+    host, port = host_port(raw)
+    if not host:
+        raise BackendError("No server address.")
+    return f"https://{host}" + (f":{port}" if port != 443 else "")
+
+
+def _t(name: str) -> str:
+    return f"{name}:#Exchange"
+
+
+def _field(uri: str) -> dict:
+    return {"__type": _t("PropertyUri"), "FieldURI": uri}
+
+
+def _folder_id(folder: str) -> dict:
+    if folder in _WELL_KNOWN.values() or folder in ("inbox", "msgfolderroot", "deleteditems", "junkemail", "drafts", "outbox", "sentitems"):
+        return {"__type": _t("DistinguishedFolderId"), "Id": folder}
+    return {"__type": _t("FolderId"), "Id": folder}
+
+
+def _get(obj: Any, *names: str, default: Any = None) -> Any:
+    """The first of these keys that the dict has (OWA's JSON names vary a little between versions)."""
+    if not isinstance(obj, dict):
+        return default
+    for name in names:
+        if name in obj and obj[name] is not None:
+            return obj[name]
+    return default
+
+
+def _id(obj: Any) -> str | None:
+    if isinstance(obj, dict):
+        return obj.get("Id")
+    return obj if isinstance(obj, str) else None
+
+
+def _when(value: Any) -> datetime | None:
+    """OWA dates: ISO 8601 with Z, an offset or neither (then UTC, the zone the requests ask for)."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone()
+
+
+def _person(value: Any) -> Person | None:
+    """A recipient as OWA sends it: `{"Mailbox": {...}}` for From/Sender, the mailbox itself in lists."""
+    if not isinstance(value, dict):
+        return None
+    box = value.get("Mailbox") if isinstance(value.get("Mailbox"), dict) else value
+    email = box.get("EmailAddress")
+    if box.get("RoutingType") == "EX" and box.get("OriginalDisplayName") and "@" in str(box.get("OriginalDisplayName")):
+        email = box["OriginalDisplayName"]
+    name = box.get("Name") or box.get("DisplayName")
+    if not email and not name:
+        return None
+    return Person(email=email, name=name)
+
+
+def _people(value: Any) -> list[Person]:
+    if isinstance(value, dict):  # {"Mailbox": [...]} in some versions
+        value = value.get("Mailbox") or value.get("Items") or []
+    return [p for p in map(_person, value or []) if p]
+
+
+def _body_text(body: Any) -> str:
+    if isinstance(body, str):
+        return normalize_whitespace(body)
+    if not isinstance(body, dict):
+        return ""
+    value = body.get("Value") or ""
+    if str(body.get("BodyType", "")).upper() == "HTML" or value.lstrip()[:1] == "<":
+        return html_to_text(value)
+    return normalize_whitespace(value)
+
+
+def _flagged(item: dict) -> bool:
+    flag = item.get("Flag")
+    if isinstance(flag, dict):
+        return flag.get("FlagStatus") == "Flagged"
+    return False
+
+
+def _is_message(item: dict) -> bool:
+    kind = str(item.get("__type", ""))
+    cls = str(item.get("ItemClass", ""))
+    if cls:
+        return cls.startswith("IPM.Note") or cls.startswith("IPM.Schedule.Meeting") or cls.startswith("REPORT.")
+    return kind.startswith(("Message", "MeetingRequest", "MeetingResponse", "MeetingCancellation", "MeetingMessage"))
+
+
+class OwaSession:
+    """One signed-in OWA session: cookies, the canary, and service.svc calls."""
+
+    def __init__(self, settings: Settings) -> None:
+        apply_transport_settings(settings)
+        self.base = owa_base(settings.server or "")
+        self.settings = settings
+        self.http = requests.Session()
+        self.http.mount("https://", PinningAdapter())
+        self.http.headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 owa-mail-mcp"
+        )
+        self.auth = _auth(settings)
+        self.canary: str | None = None
+        self.signed_in = False
+        self._lock = threading.RLock()
+        self.trace: list[str] = []
+        """What the sign-in saw, step by step: for the connection test's diagnosis."""
+
+    # --- transport -----------------------------------------------------------------------------
+
+    def _send(self, method: str, path: str, **kwargs) -> requests.Response:
+        url = self.base + path
+        try:
+            return self.http.request(method, url, auth=self.auth, allow_redirects=False, timeout=kwargs.pop("timeout", 60), **kwargs)
+        except requests.exceptions.SSLError as exc:
+            text = str(exc)
+            if "CERTIFICATE_VERIFY_FAILED" in text or "Fingerprints did not match" in text or "certificate verify failed" in text:
+                raise CertificateProblem(
+                    "The Exchange server's certificate is not trusted (or changed since the user trusted it). "
+                    "Ask the user to run `owa-mail-mcp setup` and check the certificate."
+                ) from exc
+            raise BackendError(f"TLS with {self.base} failed: {text[:200]}") from exc
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            raise BackendError(f"Cannot reach Exchange web mail at {self.base} ({type(exc).__name__}). Is the VPN on?") from exc
+
+    def _canary_cookie(self) -> str | None:
+        for cookie in self.http.cookies:
+            if cookie.name.lower() == "x-owa-canary":
+                return cookie.value
+        return None
+
+    @staticmethod
+    def _to_sign_in_page(resp: requests.Response) -> bool:
+        location = (resp.headers.get("Location") or "").lower()
+        return resp.status_code in (301, 302, 303, 307, 308) and any(p in location for p in _SIGN_IN_PAGES)
+
+    def sign_in(self) -> None:
+        """GET /owa/ with the credentials, following redirects on the same host, until the canary is set."""
+        with self._lock:
+            self.trace = []
+            self.canary = None
+            path = "/owa/"
+            for _ in range(6):
+                resp = self._send("GET", path, timeout=30)
+                resp.content  # noqa: B018 — read it all, so the connection goes back to the pool
+                self.trace.append(f"GET {path}: HTTP {resp.status_code}" + (f" → {resp.headers.get('Location')}" if resp.headers.get("Location") else ""))
+                if resp.status_code == 401:
+                    raise AuthenticationError(
+                        "Exchange web mail rejected the credentials. Calls to Exchange are paused so a wrong password "
+                        "cannot lock the account. Ask the user to re-enter the password in OWA Mail MCP setup (`owa-mail-mcp setup`)."
+                    )
+                if self._to_sign_in_page(resp):
+                    raise BackendError(
+                        "This web mail signs in through a web form (" + (resp.headers.get("Location") or "") + "), not with "
+                        "Windows sign-in: OWA mode does not support form sign-in yet."
+                    )
+                location = resp.headers.get("Location")
+                if resp.status_code in (301, 302, 303, 307, 308) and location:
+                    target = urlparse(location if "://" in location else self.base + location)
+                    if target.hostname and target.hostname.lower() != urlparse(self.base).hostname:
+                        raise BackendError(f"Web mail redirects to another server ({target.hostname}): OWA mode cannot follow it.")
+                    path = target.path + (f"?{target.query}" if target.query else "")
+                    continue
+                if resp.status_code == 404:
+                    raise BackendError(f"Web mail answered HTTP 404 at {self.base}/owa/: check the server address.")
+                if resp.status_code >= 400:
+                    raise BackendError(f"Web mail answered HTTP {resp.status_code} at {self.base}{path}.")
+                break
+            self.canary = self._canary_cookie()
+            if not self.canary:
+                # Some versions set the canary only on the first service.svc call: one that fails is fine.
+                resp = self._send("POST", "/owa/service.svc?action=GetOwaUserConfiguration", data="{}",
+                                  headers=self._headers("GetOwaUserConfiguration"), timeout=30)
+                resp.content  # noqa: B018
+                self.canary = self._canary_cookie()
+                self.trace.append(f"service.svc GetOwaUserConfiguration: HTTP {resp.status_code}")
+            self.trace.append("canary: " + ("received" if self.canary else "none"))
+            self.signed_in = True
+
+    def _headers(self, action: str) -> dict[str, str]:
+        headers = {
+            "Action": action,
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-OWA-ActionName": action,
+        }
+        if self.canary:
+            headers["X-OWA-CANARY"] = self.canary
+        return headers
+
+    def call(self, action: str, body: dict | None, *, request_type: str | None = None) -> dict:
+        """One service.svc operation. Returns the first ResponseMessage, with all of them under `_all`, or the whole
+        Body when it has none. `body` None: the call takes no request (GetOwaUserConfiguration)."""
+        payload = None if body is None else {
+            "__type": _t(f"{action}JsonRequest"),
+            "Header": {
+                "__type": _t("JsonRequestHeaders"),
+                "RequestServerVersion": "Exchange2013",
+                "TimeZoneContext": {"__type": _t("TimeZoneContext"), "TimeZoneDefinition": {"__type": _t("TimeZoneDefinitionType"), "Id": "UTC"}},
+            },
+            "Body": {"__type": _t(request_type or f"{action}Request"), **body},
+        }
+        data = b"{}" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self._lock:
+            if not self.signed_in:
+                self.sign_in()
+            for attempt in range(2):
+                resp = self._send("POST", f"/owa/service.svc?action={action}", data=data, headers=self._headers(action))
+                fresh = self._canary_cookie()
+                if fresh:
+                    self.canary = fresh
+                expired = resp.status_code in (440, 449) or self._to_sign_in_page(resp)
+                if expired and attempt == 0:
+                    resp.content  # noqa: B018
+                    self.sign_in()
+                    continue
+                break
+        return self._parse(action, resp)
+
+    def _parse(self, action: str, resp: requests.Response) -> dict:
+        status = resp.status_code
+        if status == 401:
+            raise AuthenticationError(
+                "Exchange web mail rejected the credentials. Calls to Exchange are paused so a wrong password "
+                "cannot lock the account. Ask the user to re-enter the password in OWA Mail MCP setup (`owa-mail-mcp setup`)."
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if status != 200 or not isinstance(data, dict):
+            detail = _error_text(data) if isinstance(data, dict) else _page_title(resp)
+            raise OwaCallFailed(f"Web mail answered HTTP {status} to {action}" + (f": {detail}" if detail else "") + ".", status=status)
+        body = data.get("Body", data)
+        if isinstance(body, dict) and (body.get("ExceptionName") or body.get("FaultMessage")):
+            raise OwaCallFailed(f"{action}: {_error_text(body)}", status=status, code=body.get("ResponseCode"))
+        messages = _get(body, "ResponseMessages", default=None)
+        if isinstance(messages, dict):
+            items = messages.get("Items") or []
+            if items:
+                first = items[0]
+                if first.get("ResponseClass") == "Error" or (first.get("ResponseCode") not in (None, "NoError")):
+                    code = first.get("ResponseCode")
+                    text = first.get("MessageText") or code or "error"
+                    if code in ("ErrorItemNotFound", "ErrorInvalidIdMalformed", "ErrorInvalidIdNotAnItemAttachmentId"):
+                        raise OwaCallFailed("No message with this message_id. Take ids from check_mail, search_messages or get_thread.",
+                                            status=status, code=code)
+                    if code == "ErrorAccessDenied":
+                        raise OwaCallFailed("Exchange denied access to this item or mailbox.", status=status, code=code)
+                    raise OwaCallFailed(f"{action}: {text}", status=status, code=code)
+                return {**first, "_all": items}
+        return body if isinstance(body, dict) else {}
+
+    def download(self, attachment_id: str) -> requests.Response:
+        """The file the way the OWA page downloads it, for servers whose GetAttachment leaves out the content."""
+        with self._lock:
+            if not self.signed_in:
+                self.sign_in()
+            path = f"/owa/service.svc/s/GetFileAttachment?id={quote(attachment_id, safe='')}"
+            if self.canary:
+                path += f"&X-OWA-CANARY={quote(self.canary, safe='')}"
+            return self._send("GET", path, stream=True)
+
+
+def _auth(settings: Settings):
+    login, password = settings.login or "", settings.password or ""
+    if settings.auth_type == "basic":
+        return requests.auth.HTTPBasicAuth(login, password)
+    from requests_ntlm import HttpNtlmAuth
+
+    return HttpNtlmAuth(login, password)
+
+
+def _error_text(data: dict) -> str:
+    for key in ("MessageText", "FaultMessage", "ExceptionMessage", "Message", "ExceptionName", "ResponseCode"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value[:200]
+    body = data.get("Body")
+    return _error_text(body) if isinstance(body, dict) else ""
+
+
+def _page_title(resp: requests.Response) -> str:
+    text = resp.content[:20000].decode("utf-8", errors="replace")
+    match = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    return " ".join(match.group(1).split())[:120] if match else ""
+
+
+# --- requests ---------------------------------------------------------------------------------------
+
+_ITEM_FIELDS = ("Preview", "Flag", "ConversationId", "ItemClass", "From", "Sender", "IsRead", "HasAttachments", "Importance",
+                "DateTimeReceived", "Subject", "ParentFolderId", "DisplayTo")
+
+
+def _item_shape(base: str = "Default", extra: tuple[str, ...] = (), body_type: str | None = None) -> dict:
+    shape: dict[str, Any] = {"__type": _t("ItemResponseShape"), "BaseShape": base}
+    if extra:
+        shape["AdditionalProperties"] = [_field(f) for f in extra]
+    if body_type:
+        shape["BodyType"] = body_type
+    return shape
+
+
+def _paging(offset: int, count: int) -> dict:
+    return {"__type": _t("IndexedPageView"), "BasePoint": "Beginning", "Offset": offset, "MaxEntriesReturned": count}
+
+
+def _newest_first() -> list:
+    return [{"__type": _t("SortResults"), "Order": "Descending", "Path": _field("DateTimeReceived")}]
+
+
+def _aqs_value(value: str) -> str:
+    return value.replace('"', " ").strip()
+
+
+class OwaBackend:
+    name = "owa"
+
+    def __init__(self, settings: Settings, session_factory: Callable[[Settings], OwaSession] = OwaSession) -> None:
+        missing = [n for n, v in (("OWA_MAIL_SERVER", settings.server), ("OWA_MAIL_EMAIL", settings.email), ("password", settings.password)) if not v]
+        if missing:
+            raise BackendError("OWA Mail MCP is not connected to a mailbox yet (missing: " + ", ".join(missing) + ").")
+        self._settings = settings
+        self._session = session_factory(settings)
+        self._folders: dict[str, tuple[float, Any]] = {}
+        self._extra_ok = True
+        """The server takes the additional item fields we ask for; off after it refused them once."""
+        self._aqs_ok = True
+        """The server runs AQS searches (QueryString); off after it refused one."""
+
+    @property
+    def session(self) -> OwaSession:
+        return self._session
+
+    # --- items --------------------------------------------------------------------------------
+
+    def _find(self, folder: str, offset: int, count: int, aqs: str | None = None, restriction: dict | None = None) -> tuple[list[dict], bool]:
+        """One page of FindItem in one folder, newest first. Returns the items and whether this was the last page."""
+        def body(extra: bool, with_aqs: bool) -> dict:
+            out: dict[str, Any] = {
+                "ItemShape": _item_shape("Default", _ITEM_FIELDS if extra else ()),
+                "ParentFolderIds": [_folder_id(folder)],
+                "Traversal": "Shallow",
+                "Paging": _paging(offset, count),
+                "SortOrder": _newest_first(),
+            }
+            if with_aqs and aqs:
+                out["QueryString"] = {"__type": _t("QueryStringType"), "Value": aqs}
+            if restriction:
+                out["Restriction"] = restriction
+            return out
+
+        try:
+            answer = self._session.call("FindItem", body(self._extra_ok, bool(aqs)))
+        except OwaCallFailed as exc:
+            if not self._extra_ok or exc.code:
+                raise
+            # Perhaps a field name this version does not know: ask for the default fields only.
+            try:
+                answer = self._session.call("FindItem", body(False, bool(aqs)))
+            except OwaCallFailed:
+                raise exc from None
+            self._extra_ok = False
+        root = _get(answer, "RootFolder", default={})
+        items = _get(root, "Items", default=[]) or []
+        last = bool(_get(root, "IncludesLastItemInRange", default=len(items) < count))
+        return [i for i in items if isinstance(i, dict)], last
+
+    def _scan(self, folder: str, limit: int, aqs: str | None = None, stop: Callable[[dict], bool] | None = None) -> list[dict]:
+        """Up to `limit` items, page by page, newest first; `stop` ends the scan at the first item it accepts."""
+        out: list[dict] = []
+        offset = 0
+        while len(out) < limit:
+            page, last = self._find(folder, offset, min(_PAGE, limit - len(out)), aqs=aqs)
+            for item in page:
+                if stop and stop(item):
+                    return out
+                out.append(item)
+            offset += len(page)
+            if last or not page:
+                break
+        return out
+
+    def _get_items(self, ids: list[str], *, full: bool) -> list[dict]:
+        if not ids:
+            return []
+        extra = ("Preview", "Flag", "ConversationId", "Categories", "InternetMessageId", "InReplyTo", "ToRecipients", "CcRecipients",
+                 "From", "Sender", "Attachments", "Body", "ParentFolderId") if full else ("Preview", "Flag", "ConversationId", "From",
+                                                                                         "ToRecipients", "CcRecipients")
+        body = {"ItemIds": [{"__type": _t("ItemId"), "Id": i} for i in ids]}
+        try:
+            answer = self._session.call("GetItem", {**body, "ItemShape": _item_shape("AllProperties" if full else "Default", extra, "HTML")})
+        except OwaCallFailed as exc:
+            if exc.code:  # Exchange's own answer about the items, not about the request
+                raise
+            answer = self._session.call("GetItem", {**body, "ItemShape": _item_shape("AllProperties", (), "HTML")})
+        out = []
+        for message in answer.get("_all") or [answer]:  # one ResponseMessage per id
+            if isinstance(message, dict) and message.get("ResponseClass", "Success") != "Error":
+                out.extend(i for i in (_get(message, "Items", default=[]) or []) if isinstance(i, dict))
+        return out
+
+    def _get_all(self, ids: list[str], *, full: bool) -> list[dict]:
+        """GetItem for many ids; one bad id must not hide the others."""
+        if len(ids) <= 1:
+            return self._get_items(ids, full=full)
+        out = []
+        for start in range(0, len(ids), 50):
+            chunk = ids[start:start + 50]
+            try:
+                out.extend(self._get_items(chunk, full=full))
+            except OwaCallFailed:
+                for one in chunk:
+                    try:
+                        out.extend(self._get_items([one], full=full))
+                    except OwaCallFailed:
+                        continue
+        return out
+
+    def _fetch(self, message_id: str, *, full: bool = True) -> dict:
+        items = self._get_items([message_id], full=full) if message_id else []
+        if not items or not _is_message(items[0]):
+            raise BackendError("No message with this message_id. Take ids from check_mail, search_messages or get_thread.")
+        return items[0]
+
+    # --- mapping -------------------------------------------------------------------------------
+
+    def _folder_name(self, item: dict) -> str:
+        parent = _id(item.get("ParentFolderId"))
+        if not parent:
+            return ""
+        return self._folder_names().get(parent, "")
+
+    def _summary(self, item: dict, *, with_preview: bool = True, folder: str = "") -> MessageSummary:
+        text = item.get("Preview") or ""
+        if not text and with_preview and item.get("Body"):
+            text = _body_text(item.get("Body"))
+        conv = item.get("ConversationId")
+        return MessageSummary(
+            id=_id(item.get("ItemId")) or "",
+            subject=item.get("Subject") or "",
+            sender=_person(item.get("From")) or _person(item.get("Sender")),
+            received=_when(item.get("DateTimeReceived") or item.get("DateTimeSent")),
+            folder=folder or self._folder_name(item),
+            is_read=bool(item.get("IsRead", True)),
+            has_attachments=bool(item.get("HasAttachments")),
+            importance=str(item.get("Importance") or "Normal").lower(),
+            preview=preview(normalize_whitespace(text)) if with_preview else "",
+            conversation_id=_id(conv),
+            flagged=_flagged(item),
+            to=_people(item.get("ToRecipients")),
+            cc=_people(item.get("CcRecipients")),
+        )
+
+    def _message(self, item: dict) -> Message:
+        summary = self._summary(item)
+        body = _body_text(item.get("Body"))
+        if body and not summary.preview:
+            summary.preview = preview(body)
+        attachments = [a for a in (item.get("Attachments") or []) if isinstance(a, dict)]
+        return Message(
+            **summary.__dict__,
+            body=body,
+            attachments=[a.get("Name") or "attachment" for a in attachments],
+            internet_message_id=item.get("InternetMessageId"),
+            in_reply_to=item.get("InReplyTo"),
+            categories=list(item.get("Categories") or []),
+        )
+
+    # --- folders -------------------------------------------------------------------------------
+
+    def _all_folders(self) -> list[dict]:
+        cached = self._folders.get("all")
+        if cached and time.monotonic() - cached[0] < _FOLDER_CACHE_SECONDS:
+            return cached[1]
+        answer = self._session.call("FindFolder", {
+            "FolderShape": {"__type": _t("FolderResponseShape"), "BaseShape": "Default",
+                            "AdditionalProperties": [_field("FolderClass"), _field("ParentFolderId"), _field("DistinguishedFolderId")]},
+            "ParentFolderIds": [_folder_id("msgfolderroot")],
+            "Traversal": "Deep",
+        })
+        folders = [f for f in (_get(_get(answer, "RootFolder", default={}), "Folders", default=[]) or []) if isinstance(f, dict)]
+        self._folders["all"] = (time.monotonic(), folders)
+        return folders
+
+    def _well_known(self) -> dict[str, dict]:
+        cached = self._folders.get("known")
+        if cached and time.monotonic() - cached[0] < _FOLDER_CACHE_SECONDS:
+            return cached[1]
+        answer = self._session.call("GetFolder", {
+            "FolderShape": {"__type": _t("FolderResponseShape"), "BaseShape": "Default"},
+            "FolderIds": [_folder_id(f) for f in ("inbox", "sentitems", *_SKIPPED)],
+        })
+        found: dict[str, dict] = {}
+        # One ResponseMessage per folder: _parse returns the first, so read the others from the raw list too.
+        for name, folder in zip(("inbox", "sentitems", *_SKIPPED), _folders_of(answer)):
+            if folder:
+                found[name] = folder
+        self._folders["known"] = (time.monotonic(), found)
+        return found
+
+    def _folder_names(self) -> dict[str, str]:
+        cached = self._folders.get("names")
+        if cached and time.monotonic() - cached[0] < _FOLDER_CACHE_SECONDS:
+            return cached[1]
+        names: dict[str, str] = {}
+        try:
+            for f in self._all_folders():
+                fid = _id(f.get("FolderId"))
+                if fid:
+                    names[fid] = f.get("DisplayName") or ""
+        except BackendError:
+            pass
+        self._folders["names"] = (time.monotonic(), names)
+        return names
+
+    def _folder_paths(self) -> list[tuple[str, dict]]:
+        folders = self._all_folders()
+        by_id = {_id(f.get("FolderId")): f for f in folders}
+
+        def path(f: dict, depth: int = 0) -> str:
+            parent = by_id.get(_id(f.get("ParentFolderId")))
+            name = f.get("DisplayName") or ""
+            return name if parent is None or depth > 20 else path(parent, depth + 1) + "/" + name
+
+        return [(path(f), f) for f in folders]
+
+    def _scope(self, scope: FolderScope) -> list[tuple[str, str]]:
+        """(folder id, name) to look in: Inbox and Sent first, then the other mail folders."""
+        if scope in ("inbox", "sent"):
+            return [(_WELL_KNOWN[scope], "")]
+        first = [("inbox", ""), ("sentitems", "")]
+        if scope == "inbox_and_sent":
+            return first
+        try:
+            known = self._well_known()
+            skip = {_id(f.get("FolderId")) for name, f in known.items() if name in _SKIPPED}
+            first_ids = {_id(known[n].get("FolderId")) for n in ("inbox", "sentitems") if n in known}
+            rest = [(_id(f.get("FolderId")) or "", f.get("DisplayName") or "") for f in self._all_folders()
+                    if (f.get("FolderClass") in ("IPF.Note", None)) and _id(f.get("FolderId")) not in skip | first_ids]
+        except BackendError:
+            rest = []
+        return (first + [r for r in rest if r[0]])[:_MAX_FOLDERS]
+
+    # --- MailBackend: reading ---------------------------------------------------------------------
+
+    def whoami(self) -> Person:
+        name = None
+        try:
+            config = self._session.call("GetOwaUserConfiguration", None)
+            session = _get(config, "SessionSettings", default={})
+            name = _get(session, "UserDisplayName", "DisplayName")
+        except BackendError as exc:
+            if isinstance(exc, AuthenticationError):
+                raise
+        if not name:
+            try:
+                found = self.find_people(self._settings.email or "", 1)
+                name = found[0].name if found else None
+            except AuthenticationError:
+                raise
+            except BackendError:
+                pass
+        if not name:
+            self.unread_count()  # at least one call that must work: a connection test must not pass on nothing
+        return Person(email=self._settings.email, name=name)
+
+    def unread_count(self) -> int | None:
+        answer = self._session.call("GetFolder", {
+            "FolderShape": {"__type": _t("FolderResponseShape"), "BaseShape": "Default"},
+            "FolderIds": [_folder_id("inbox")],
+        })
+        folders = _folders_of(answer)
+        count = _get(folders[0], "UnreadCount") if folders and folders[0] else None
+        return int(count) if count is not None else None
+
+    def search(self, query: SearchQuery) -> SearchResult:
+        aqs = []
+        if query.text:
+            aqs.append(query.text.strip())
+        if query.sender:
+            aqs.append(f'from:"{_aqs_value(query.sender)}"')
+        if query.recipient:
+            aqs.append(f'participants:"{_aqs_value(query.recipient)}"')
+        if query.subject:
+            aqs.append(f'subject:"{_aqs_value(query.subject)}"')
+        text_query = " ".join(aqs) or None
+
+        def wanted(item: dict) -> bool:
+            if not _is_message(item):
+                return False
+            received = _when(item.get("DateTimeReceived"))
+            if query.since and received and received < query.since:
+                return False
+            if query.until and received and received >= query.until:
+                return False
+            if query.unread_only and item.get("IsRead", True):
+                return False
+            if query.has_attachments is not None and bool(item.get("HasAttachments")) != query.has_attachments:
+                return False
+            if text_query and not self._aqs_ok and not _local_match(item, query):
+                return False
+            return True
+
+        def too_old(item: dict) -> bool:
+            received = _when(item.get("DateTimeReceived"))
+            return bool(query.since and received and received < query.since)
+
+        hits: list[tuple[dict, str]] = []
+        scanned = 0
+        capped = False
+        for folder_id, name in self._scope(query.folder):
+            use_aqs = text_query if self._aqs_ok else None
+            try:
+                page = self._scan(folder_id, _SCAN_CAP, aqs=use_aqs, stop=too_old)
+            except OwaCallFailed:
+                if not use_aqs:
+                    raise
+                # This server does not take AQS through OWA: look at the newest messages here instead.
+                self._aqs_ok = False
+                page = self._scan(folder_id, _SCAN_CAP, stop=too_old)
+            scanned += len(page)
+            capped = capped or len(page) >= _SCAN_CAP
+            hits.extend((i, name) for i in page if wanted(i))
+        hits.sort(key=lambda h: _when(h[0].get("DateTimeReceived")) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        complete = len(hits) <= query.limit and not capped
+        hits = hits[: query.limit]
+        found = [self._summary(item, folder=name) for item, name in hits]
+        missing = [s for s in found if not s.preview or (not s.to and query.folder == "sent")]
+        if missing:
+            by_id = {_id(i.get("ItemId")): i for i in self._get_all([s.id for s in missing], full=False)}
+            for s in missing:
+                extra = by_id.get(s.id)
+                if extra:
+                    fresh = self._summary(extra, folder=s.folder)
+                    s.preview = s.preview or fresh.preview
+                    s.to, s.cc = s.to or fresh.to, s.cc or fresh.cc
+                    s.conversation_id = s.conversation_id or fresh.conversation_id
+        return SearchResult(messages=found, scanned=scanned, complete=complete)
+
+    def get_message(self, message_id: str) -> Message:
+        return self._message(self._fetch(message_id))
+
+    def get_thread(self, message_id: str, max_messages: int) -> list[Message]:
+        anchor = self._fetch(message_id, full=False)
+        conv = _id(anchor.get("ConversationId"))
+        ids: list[str] = []
+        if conv:
+            try:
+                ids = self._conversation_ids(conv, max_messages)
+            except OwaCallFailed as exc:
+                log.debug("GetConversationItems failed: %s", exc)
+            if not ids:
+                for folder_id, _ in self._scope("inbox_and_sent"):
+                    for item in self._scan(folder_id, _SCAN_CAP):
+                        if _id(item.get("ConversationId")) == conv:
+                            ids.append(_id(item.get("ItemId")) or "")
+        ids = [i for i in dict.fromkeys(ids) if i] or [message_id]
+        items = [i for i in self._get_all(ids, full=True) if _is_message(i)]
+        messages = [self._message(i) for i in items]
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        messages.sort(key=lambda m: m.received or epoch)
+        return messages[-max_messages:] or [self.get_message(message_id)]
+
+    def _conversation_ids(self, conv: str, limit: int) -> list[str]:
+        answer = self._session.call("GetConversationItems", {
+            "Conversations": [{"__type": _t("ConversationRequestType"), "ConversationId": {"__type": _t("ItemId"), "Id": conv}}],
+            "ItemShape": _item_shape("IdOnly"),
+            "FoldersToIgnore": [_folder_id("deleteditems"), _folder_id("drafts")],
+            "MaxItemsToReturn": max(limit, 1),
+            "SortOrder": "DateOrderDescending",
+        })
+        conversation = _get(answer, "Conversation", default={})
+        ids = []
+        for node in _get(conversation, "ConversationNodes", default=[]) or []:
+            for item in _get(node, "Items", default=[]) or []:
+                if isinstance(item, dict) and _id(item.get("ItemId")):
+                    ids.append(_id(item.get("ItemId")))
+        return ids[:limit]
+
+    def scan_headers(self, folder: FolderScope, since: datetime | None, until: datetime | None, max_items: int) -> list[MessageSummary]:
+        out: list[tuple[dict, str]] = []
+
+        def too_old(item: dict) -> bool:
+            received = _when(item.get("DateTimeReceived"))
+            return bool(since and received and received < since)
+
+        for folder_id, name in self._scope(folder):
+            for item in self._scan(folder_id, max_items, stop=too_old):
+                received = _when(item.get("DateTimeReceived"))
+                if until and received and received >= until:
+                    continue
+                if _is_message(item):
+                    out.append((item, name))
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        out.sort(key=lambda h: _when(h[0].get("DateTimeReceived")) or epoch, reverse=True)
+        summaries = [self._summary(i, with_preview=False, folder=n) for i, n in out[:max_items]]
+        if folder == "sent" and any(not s.to for s in summaries):
+            # FindItem has only DisplayTo (names): addresses cost a GetItem.
+            by_id = {_id(i.get("ItemId")): i for i in self._get_all([s.id for s in summaries if not s.to], full=False)}
+            for s in summaries:
+                if not s.to and s.id in by_id:
+                    s.to = _people(by_id[s.id].get("ToRecipients"))
+        return summaries
+
+    def read_attachment(self, message_id: str, attachment: str) -> AttachmentData:
+        item = self._fetch(message_id)
+        att = pick_attachment([a for a in (item.get("Attachments") or []) if isinstance(a, dict)], attachment,
+                              lambda a: a.get("Name") or "")
+        name = att.get("Name") or "attachment"
+        size = att.get("Size")
+        att_id = _id(att.get("AttachmentId"))
+        if not att_id:
+            raise BackendError(f"Exchange gave no id for {name}.")
+        is_item = str(att.get("__type", "")).startswith("ItemAttachment")
+        if not is_item and size and size > MAX_BYTES:
+            raise BackendError(f"{name} is {size // 1024 // 1024} MB; only files up to {MAX_BYTES // 1024 // 1024} MB are read.")
+        answer = self._session.call("GetAttachment", {
+            "AttachmentShape": {"__type": _t("AttachmentResponseShape"), "BodyType": "HTML"},
+            "AttachmentIds": [{"__type": _t("AttachmentId"), "Id": att_id}],
+        })
+        got = (_get(answer, "Attachments", default=[]) or [{}])[0] or {}
+        if is_item or got.get("Item"):
+            inner = got.get("Item") or {}
+            subject = inner.get("Subject") or ""
+            return AttachmentData(name=name, content_type="message/rfc822", size=size,
+                                  text=(f"Subject: {subject}\n\n" if subject else "") + _body_text(inner.get("Body")))
+        content = got.get("Content")
+        data = base64.b64decode(content) if content else self._download(att_id, name)
+        return AttachmentData(name=name, content_type=got.get("ContentType") or att.get("ContentType"), size=size or len(data), data=data)
+
+    def _download(self, att_id: str, name: str) -> bytes:
+        resp = self._session.download(att_id)
+        if resp.status_code != 200:
+            raise BackendError(f"Web mail answered HTTP {resp.status_code} when downloading {name}.")
+        data = b""
+        for chunk in resp.iter_content(65536):
+            data += chunk
+            if len(data) > MAX_BYTES:
+                resp.close()
+                raise BackendError(f"{name} is over {MAX_BYTES // 1024 // 1024} MB; only smaller files are read.")
+        return data
+
+    def find_people(self, query: str, limit: int) -> list[Person]:
+        try:
+            answer = self._session.call("ResolveNames", {
+                "UnresolvedEntry": query,
+                "ReturnFullContactData": True,
+                "SearchScope": "ActiveDirectoryContacts",
+                "ContactDataShape": "Default",
+            })
+        except OwaCallFailed as exc:
+            if exc.code == "ErrorNameResolutionNoResults":
+                return []
+            raise
+        resolutions = _get(_get(answer, "ResolutionSet", default={}), "Resolutions", "Items", default=[]) or []
+        people: list[Person] = []
+        for entry in resolutions:
+            if not isinstance(entry, dict):
+                continue
+            box = _person(entry.get("Mailbox") or {}) or Person(email=None)
+            contact = entry.get("Contact") if isinstance(entry.get("Contact"), dict) else {}
+            people.append(Person(
+                email=box.email,
+                name=contact.get("DisplayName") or box.name,
+                job_title=contact.get("JobTitle"),
+                department=contact.get("Department"),
+                office=contact.get("OfficeLocation"),
+            ))
+            if len(people) >= limit:
+                break
+        return people
+
+    def list_folders(self) -> list[dict]:
+        return [{"path": path, "unread": f.get("UnreadCount"), "total": f.get("TotalCount")}
+                for path, f in self._folder_paths() if f.get("FolderClass") in ("IPF.Note", None)]
+
+    # --- not yet in OWA mode -----------------------------------------------------------------------
+
+    @staticmethod
+    def _not_yet(what: str):
+        raise BackendError(
+            f"{what} is not available yet when the mailbox is connected through web mail (OWA mode): this version reads "
+            "and searches mail only. Tell the user; they can do it in Outlook or web mail."
+        )
+
+    def send(self, message: Outgoing) -> str | None:
+        self._not_yet("Sending email")
+
+    def save_draft(self, message: Outgoing) -> str | None:
+        self._not_yet("Saving drafts")
+
+    def update_messages(self, message_ids: list[str], *, read: bool | None, flag: str | None,
+                        add_categories: list[str], remove_categories: list[str]) -> int:
+        self._not_yet("Marking messages")
+
+    def move_messages(self, message_ids: list[str], folder: str) -> tuple[str, list[str]]:
+        self._not_yet("Moving messages")
+
+    def list_events(self, start: datetime, end: datetime, limit: int) -> list[Event]:
+        self._not_yet("The calendar")
+
+    def get_event(self, event_id: str) -> Event:
+        self._not_yet("The calendar")
+
+    def cancel_event(self, event_id: str, message: str) -> str:
+        self._not_yet("The calendar")
+
+    def create_event(self, subject: str, start: datetime, end: datetime, attendees: list[str], location: str, body: str,
+                     optional: list[str] | None = None) -> Event:
+        self._not_yet("The calendar")
+
+    def event_details(self, event_id: str) -> dict:
+        self._not_yet("The calendar")
+
+    def free_busy(self, emails: list[str], start: datetime, end: datetime) -> dict:
+        self._not_yet("The calendar")
+
+    def reschedule_event(self, event_id: str, start: datetime, end: datetime) -> None:
+        self._not_yet("The calendar")
+
+
+def _folders_of(answer: dict) -> list[dict | None]:
+    """Folders from a GetFolder answer: one ResponseMessage per folder asked for, each with `Folders: [folder]`;
+    None where Exchange answered with an error (a mailbox without that folder)."""
+    raw = answer.get("_all") if isinstance(answer, dict) else None
+    messages = raw if isinstance(raw, list) else [answer]
+    out: list[dict | None] = []
+    for message in messages:
+        folders = [f for f in (_get(message, "Folders", default=[]) or []) if isinstance(f, dict)]
+        out.append(folders[0] if folders else None)
+    return out
+
+
+def _local_match(item: dict, query: SearchQuery) -> bool:
+    """What AQS would have matched, checked on the fields FindItem returns (no bodies: subject and preview)."""
+    sender = _person(item.get("From")) or _person(item.get("Sender")) or Person(email=None)
+    who = f"{sender.name or ''} {sender.email or ''}".lower()
+    subject = (item.get("Subject") or "").lower()
+    text = f"{subject} {(item.get('Preview') or '').lower()} {who}"
+    if query.sender and query.sender.lower() not in who:
+        return False
+    if query.subject and query.subject.lower() not in subject:
+        return False
+    if query.recipient and query.recipient.lower() not in f"{(item.get('DisplayTo') or '').lower()} {who}":
+        return False
+    if query.text and not all(word in text for word in query.text.lower().split()):
+        return False
+    return True

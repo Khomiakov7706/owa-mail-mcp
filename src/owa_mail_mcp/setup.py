@@ -28,7 +28,8 @@ from .web import LocalWebApp
 
 SERVER_NAME = "owa-mail"
 CLIENTS = ("claude-code", "codex", "claude-desktop", "cursor", "opencode", "kilo")
-_AUTH_TYPES = ("ntlm", "basic", "kerberos")
+_AUTH_TYPES = ("ntlm", "basic", "kerberos", "owa")
+"""`owa` is not a sign-in method of its own: it means OWA mode (backend `owa`) with Windows sign-in (NTLM)."""
 
 
 def server_command() -> tuple[str, list[str]]:
@@ -119,7 +120,7 @@ class SetupApp:
         diagnoser: Callable[[Settings], Any] | None = None,
     ) -> None:
         self._on_done = on_done
-        self._factory = backend_factory or _ews_backend
+        self._factory = backend_factory or _backend
         self._probe = prober
         self._diagnoser = diagnoser if diagnoser is not None else (_ews_diagnosis if backend_factory is None else None)
         self._lock = threading.Lock()
@@ -160,7 +161,7 @@ class SetupApp:
                 "server": settings.server or "",
                 "email": settings.email or "",
                 "username": settings.username if settings.username and settings.username != settings.email else "",
-                "auth_type": settings.auth_type,
+                "auth_type": "owa" if settings.backend == "owa" else settings.auth_type,
                 "proxy": settings.proxy or "",
             },
             "legacy_tls": list(settings.legacy_tls),
@@ -213,7 +214,8 @@ class SetupApp:
         proxy = str(data.get("proxy") or "").strip() or None
         if proxy and not re.match(r"^(https?://)?[\w.-]+:\d{1,5}/?$", proxy):
             return saved, t("msg.proxy_format", lang)
-        settings = replace(saved, backend="ews", server=server, email=email, username=username, auth_type=auth, password=None, proxy=proxy)
+        backend, auth = ("owa", "ntlm") if auth == "owa" else ("ews", auth)
+        settings = replace(saved, backend=backend, server=server, email=email, username=username, auth_type=auth, password=None, proxy=proxy)
         password = str(data.get("password") or "")
         if not password:
             # An empty field means the stored password, but only for the login and the server it was entered for:
@@ -420,10 +422,10 @@ def install_client(target: str, lang: str | None = None) -> dict[str, Any]:
     return {"ok": False, "message": f"unknown client {target!r}: use one of {', '.join(CLIENTS)}", "unknown": True}
 
 
-def _ews_backend(settings: Settings):
-    from .ews_backend import EWSBackend
+def _backend(settings: Settings):
+    from .__main__ import make_backend
 
-    return EWSBackend(settings)
+    return make_backend(settings)
 
 
 def network_message(host: str, port: int, exc: ServerUnreachable, lang: str | None = None) -> str:
@@ -454,9 +456,11 @@ def system_proxy_hint(lang: str | None = None) -> str:
 
 
 def _ews_diagnosis(settings: Settings):
-    from .diagnose import diagnose
+    from .diagnose import diagnose, diagnose_owa
     from .ews_backend import ews_endpoint
 
+    if settings.backend == "owa":
+        return diagnose_owa(settings)
     return diagnose(settings, ews_endpoint(settings.server or ""))
 
 

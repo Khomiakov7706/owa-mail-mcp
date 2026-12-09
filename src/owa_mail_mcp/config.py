@@ -47,7 +47,8 @@ def config_path() -> Path:
 @dataclass(frozen=True)
 class Settings:
     backend: str = "ews"
-    """`ews` (Exchange Web Services) or `demo` (built-in sample mailbox, no network)."""
+    """`ews` (Exchange Web Services), `owa` (OWA web mail's own interface, where EWS is closed) or `demo`
+    (built-in sample mailbox, no network)."""
     server: str | None = None
     """Host (`mail.company.com`), OWA URL (`https://mail.company.com/owa`) or full EWS URL."""
     email: str | None = None
@@ -130,7 +131,7 @@ class Settings:
             _migrate_legacy_password(values.get("username") or values.get("email"), values.get("server"))
         values.update(_env_overrides())
         settings = cls(**values)
-        if with_password and not settings.password and settings.backend == "ews":
+        if with_password and not settings.password and settings.backend in ("ews", "owa"):
             settings = replace(settings, password=get_password(settings.login, settings.server))
         return settings
 
