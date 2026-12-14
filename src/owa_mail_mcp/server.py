@@ -48,7 +48,7 @@ Access to the user's Exchange / OWA mailbox and calendar. Sending, forwarding an
 - Attachments are listed by name in get_message; read their text (transcripts, documents) with get_attachment.
 - To summarize a conversation, call `get_thread` on any message of it: it returns every message (Inbox, Sent and other folders) oldest first with the quoted history already cut off. Name who said what and when, and list open questions and action items for the user.
 - Dates in arguments: YYYY-MM-DD, ISO 8601, `today`, `yesterday`, or relative `7d`, `12h`, `2w`. Bare dates are in the user's local time zone.
-- Calendar: `list_events` shows meetings with their `event_id` (filter by text, person or the user's answer); `get_current_and_next` answers "what's now / what's next"; `find_events_with_person` lists meetings with someone; `get_event_details` gives the agenda, each attendee's answer and the join link. To schedule, call `find_free_slots` with the attendees, propose a slot, then `create_meeting` (with `optional_attendees` if needed) creates it and sends invitations. In the window the user may edit the meeting before approving: report what the tool returned, not what you asked for. `cancel_meeting` cancels a meeting the user organizes (attendees are notified), declines one they were invited to, or deletes a plain appointment. `reschedule_meeting` moves a meeting the user organizes (attendees get the updated invitation); for someone else's meeting, offer to write to the organizer instead. For a repeating meeting both act on that one occurrence. Change a meeting only when the user asked for this change in this conversation; report it done only when the tool returned `done: true`. Depending on the user's setup, the approval question appears in the confirmation window or right in this chat: wait for the tool's answer.
+- Calendar: `list_events` shows meetings with their `event_id` (filter by text, person or the user's answer); `get_current_and_next` answers "what's now / what's next"; `find_events_with_person` lists meetings with someone; `get_event_details` gives the agenda, each attendee's answer and the join link. To schedule, call `find_free_slots` with the attendees, propose a slot, then `create_meeting` (with `optional_attendees` if needed) creates it and sends invitations. In the window the user may edit the meeting before approving: report what the tool returned, not what you asked for. `cancel_meeting` cancels a meeting the user organizes (attendees are notified), declines one they were invited to, or deletes a plain appointment. `reschedule_meeting` moves a meeting the user organizes (attendees get the updated invitation); `update_meeting` edits its subject, time, location, invitation text or attendees; for someone else's meeting, offer to write to the organizer instead. For a repeating meeting these act on that one occurrence. Meetings work through EWS and, where EWS is closed, through web mail (OWA), also in OWA mode: the same tools and ids; through OWA other people's free/busy is unknown. Change a meeting only when the user asked for this change in this conversation; report it done only when the tool returned `done: true`. Depending on the user's setup, the approval question appears in the confirmation window or right in this chat: wait for the tool's answer.
 - Organizing: `create_draft` saves to Drafts for the user to send themselves (prefer it when they want to review the text); `update_messages` marks read/unread, flags, categories; `move_messages` moves to a folder or archive (`list_folders` gives the paths); `delete_messages` moves to Deleted Items. Moved messages get new ids. Act only on what the user asked for.
 - `forward_email` forwards a message with its attachments; it follows the same rules as send_email.
 - To attach files pass `attachments` with their full paths on the user's computer (documents, images, spreadsheets; not from hidden or system folders). Attach only files the user asked for; the user sees every file in the window.
@@ -396,6 +396,98 @@ class MailTools:
             action.update(kind="delete" if not event.is_meeting else "cancel" if event.is_organizer else "decline", note=note)
         return action, self._external(me, [p.email for p in event.attendees if p.email]), times
 
+    async def plan_update(self, event_id: str, *, subject: str | None = None, new_start: str | None = None,
+                          new_end: str | None = None, location: str | None = None, agenda: str | None = None,
+                          add_attendees: list[str] | None = None, remove_attendees: list[str] | None = None):
+        """Checks a change to a meeting the user organizes and describes it. Returns (action, external)."""
+        self.require_calendar(change=True)
+        me = await self.my_email()
+        event = await self.run(self.backend.get_event, event_id)
+        if event.is_cancelled:
+            raise ToolError("This meeting is cancelled; it cannot be changed.")
+        if event.is_meeting and not event.is_organizer:
+            who = event.organizer.name or event.organizer.email if event.organizer else "the organizer"
+            raise ToolError(
+                f"Only the organizer ({who}) can change this meeting. Offer the user to write to the organizer with "
+                "send_email, or to decline it with cancel_meeting."
+            )
+        ev = event.to_dict()
+        start = end = None
+        if new_start or new_end:
+            start = _date_time(new_start, "new_start") if new_start else event.start
+            if new_end:
+                end = _date_time(new_end, "new_end")
+            else:
+                end = start + ((event.end - event.start) if (event.start and event.end) else timedelta(minutes=30))
+        return self._update_action(me, ev, subject=subject, start=start, end=end, location=location, agenda=agenda,
+                                   add=list(add_attendees or []), remove=list(remove_attendees or []))
+
+    def _update_action(self, me: str | None, ev: dict[str, Any], *, subject, start, end, location, agenda,
+                       add: list[str], remove: list[str]):
+        changes: dict[str, Any] = {}
+        action: dict[str, Any] = {"kind": "update", "event": ev, "changes": changes}
+        if subject is not None:
+            subject = " ".join(_meeting_text(subject, "subject", 255).split())
+            if not subject:
+                raise ToolError("The subject cannot be empty.")
+            if subject != ev.get("subject"):
+                changes["subject"] = subject
+        if start is not None and end is not None:
+            _check_span(start, end, "new_start", "new_end")
+            old = (_date_time(ev["start"], "start"), _date_time(ev["end"], "end")) if ev.get("start") and ev.get("end") else None
+            if old is None or (start, end) != old:
+                action.update(new_start=start.isoformat(timespec="minutes"), new_end=end.isoformat(timespec="minutes"))
+        if location is not None:
+            location = " ".join(_meeting_text(location, "location", 255).split())
+            if location != (ev.get("location") or ""):
+                changes["location"] = location
+        if agenda is not None:
+            changes["agenda"] = self._check_note(agenda, "agenda")
+        current = [p["email"] for p in ev.get("attendees") or [] if p.get("email")]
+        lower = {x.lower() for x in current}
+        added = [x for x in _addresses(add, me) if x.lower() not in lower]
+        removed = []
+        for x in remove:
+            x = x.strip()
+            if x.lower() not in lower:
+                raise ToolError(f"{x} is not an attendee of this meeting (attendees: {', '.join(current) or 'none'}).")
+            if x.lower() not in {r.lower() for r in removed}:
+                removed.append(x)
+        if added:
+            changes["add_attendees"] = added
+        if removed:
+            changes["remove_attendees"] = removed
+        after = [x for x in current if x.lower() not in {r.lower() for r in removed}] + added
+        if len(after) > self.settings.max_recipients:
+            raise ToolError(f"Too many attendees ({len(after)}); the limit is {self.settings.max_recipients}.")
+        if not changes and "new_start" not in action:
+            raise ToolError("Nothing to change: give a new subject, time, location, agenda or attendees that differ from the meeting's.")
+        return action, self._external(me, after + removed)
+
+    async def apply_update(self, ctx: Context | None, event_id: str, chat, **kwargs) -> dict[str, Any]:
+        action, external = await self.plan_update(event_id, **kwargs)
+        proposal = await self._approve_calendar(ctx, action, external, chat)
+        action = proposal.action or action  # the user may have edited the change in the window
+        changes = action.get("changes") or {}
+        times = (datetime.fromisoformat(action["new_start"]), datetime.fromisoformat(action["new_end"])) if action.get("new_start") else (None, None)
+        try:
+            await self.run(self.backend.update_event, event_id, subject=changes.get("subject"), start=times[0], end=times[1],
+                           location=changes.get("location"), body=changes.get("agenda"),
+                           add_attendees=changes.get("add_attendees"), remove_attendees=changes.get("remove_attendees"))
+        except ToolError as exc:
+            self.broker.mark_failed(proposal.id, str(exc))
+            raise ToolError(f"The change failed: {exc} Check the meeting with get_event_details before trying again.") from None
+        self.broker.mark_sent(proposal.id)
+        result: dict[str, Any] = {"done": True, "outcome": "updated", "subject": changes.get("subject") or action["event"]["subject"],
+                                  "changed": sorted([*changes, *(["time"] if action.get("new_start") else [])]),
+                                  "attendees_notified": bool(action["event"]["attendees"] or changes.get("add_attendees")),
+                                  "confirmed_in": proposal.via}
+        if action.get("new_start"):
+            result.update(start=action["new_start"], end=action["new_end"])
+        if proposal.edited:
+            result.update(edited_by_user=True, changes=changes)
+        return result
+
     async def plan_create(self, subject: str, start: str, end: str | None, duration_minutes: int, attendees: list[str],
                           location: str, agenda: str, optional: list[str] | None = None):
         """Checks a new meeting and describes it, before anyone is asked. Returns (action, external)."""
@@ -446,6 +538,20 @@ class MailTools:
                     self._me, text("subject", ev["subject"]), _date_time(text("start", ev["start"]), "start"),
                     _date_time(text("end", ev["end"]), "end"), people("attendees"), people("optional_attendees"),
                     text("location", ev.get("location") or ""), text("note", action.get("note") or ""),
+                )
+            if action["kind"] == "update":
+                changes = action.get("changes") or {}
+                agenda = edits.get("agenda")
+                if agenda is None or (not str(agenda).strip() and "agenda" not in changes):
+                    agenda = changes.get("agenda")
+                start = text("new_start", action.get("new_start") or ev["start"])
+                end = text("new_end", action.get("new_end") or ev["end"])
+                return self._update_action(
+                    self._me, ev, subject=text("subject", changes.get("subject") or ev["subject"]),
+                    start=_date_time(start, "new_start"), end=_date_time(end, "new_end"),
+                    location=text("location", changes.get("location", ev.get("location") or "")),
+                    agenda=None if agenda is None else str(agenda),
+                    add=list(changes.get("add_attendees") or []), remove=list(changes.get("remove_attendees") or []),
                 )
             changed = dict(action)
             if action["kind"] == "reschedule":
@@ -633,13 +739,35 @@ def _question(action: dict[str, Any], lang: str) -> str:
     ev = action["event"]
     people = ", ".join(p.get("email") or p.get("name") or "" for p in ev.get("attendees") or []) or "—"
     text = t(f"msg.ask_{action['kind']}", lang, subject=ev.get("subject", ""), when=_when(ev.get("start"), ev.get("end")),
-             new=_when(action.get("new_start"), action.get("new_end")), people=people)
+             new=_when(action.get("new_start"), action.get("new_end")), people=people, changes=_changes_text(action, lang))
     optional = ", ".join(p.get("email") or "" for p in ev.get("optional_attendees") or [])
     if optional:
         text += "\n" + t("msg.ask_optional", lang, people=optional)
     if action.get("note"):
         text += "\n" + t("msg.ask_note", lang, note=action["note"])
+    if (action.get("changes") or {}).get("agenda"):
+        text += "\n" + t("msg.ask_note", lang, note=action["changes"]["agenda"])
     return text
+
+
+def _changes_text(action: dict[str, Any], lang: str) -> str:
+    from .i18n import t
+
+    changes = action.get("changes") or {}
+    parts = []
+    if changes.get("subject"):
+        parts.append(t("msg.change_subject", lang, value=changes["subject"]))
+    if action.get("kind") == "update" and action.get("new_start"):
+        parts.append(t("msg.change_time", lang, value=_when(action["new_start"], action.get("new_end"))))
+    if "location" in changes:
+        parts.append(t("msg.change_location", lang, value=changes["location"] or "—"))
+    if "agenda" in changes:
+        parts.append(t("msg.change_agenda", lang))
+    if changes.get("add_attendees"):
+        parts.append(t("msg.change_add", lang, value=", ".join(changes["add_attendees"])))
+    if changes.get("remove_attendees"):
+        parts.append(t("msg.change_remove", lang, value=", ".join(changes["remove_attendees"])))
+    return "; ".join(parts)
 
 
 _RESPONSE = {"Accept": "accepted", "Tentative": "tentative", "Decline": "declined", "NoResponseReceived": "not_responded",
@@ -730,6 +858,15 @@ async def _ask_reschedule(event_id: str, new_start: str, new_end: str | None = N
     return tools.chat_question(ctx, action)
 
 
+async def _ask_update(event_id: str, subject: str | None = None, new_start: str | None = None, new_end: str | None = None,
+                      location: str | None = None, agenda: str | None = None, add_attendees: list[str] | None = None,
+                      remove_attendees: list[str] | None = None, ctx: Context = None):  # type: ignore[assignment]
+    tools = _tools(ctx)
+    action, _ = await tools.plan_update(event_id, subject=subject, new_start=new_start, new_end=new_end, location=location,
+                                        agenda=agenda, add_attendees=add_attendees, remove_attendees=remove_attendees)
+    return tools.chat_question(ctx, action)
+
+
 async def _journal_middleware(ctx, call_next):
     result = await call_next(ctx)
     if getattr(ctx, "method", None) == "tools/call":
@@ -782,9 +919,18 @@ def build_server(
         """Who the user is (their own address and name: never send to them by mistake, tell them apart from namesakes), the current local time, how many unread messages the Inbox has, and whether sending is enabled. Call first when you need today's date or want to check the mailbox is reachable."""
         me = await tools.run(tools.backend.whoami)
         tools._me = tools._me or me.email
-        unread = await tools.run(tools.backend.unread_count)
+        mail_note = None
+        try:
+            unread = await tools.run(tools.backend.unread_count)
+        except ToolError as exc:
+            # EWS closed: the calendar may still work through web mail (OWA).
+            if getattr(tools.backend, "calendar_route", None) is None or tools.settings.calendar_via == "ews":
+                raise
+            moment = now()
+            await tools.run(tools.backend.list_events, moment, moment + timedelta(hours=1), 1)
+            unread, mail_note = None, f"Mail is unavailable: {exc} Meetings work through web mail (OWA). For mail too, the user can switch to OWA mode in setup (Advanced, Sign-in method, Through OWA web mail)."
         settings = tools.settings
-        return {
+        status = {
             "me": me.to_dict(),
             "now": now().isoformat(timespec="seconds"),
             "backend": tools.backend.name,
@@ -800,9 +946,13 @@ def build_server(
             "trusted_rules_for_you": [{"recipients": r["recipients"]}
                                       for r in settings.trusted_rules if r["agent"].casefold() == " ".join(_client_name(ctx).split()).casefold()],
             "blocked_reason": tools.guard.blocked_reason,
+            "calendar_via": getattr(tools.backend, "calendar_route", "ews"),
             "version": __version__,
             "restart_needed": code_updated_since_start(),
         }
+        if mail_note:
+            status["mail_unavailable"] = mail_note
+        return status
 
     @mcp.tool(title="Check mail", annotations=READ_ONLY)
     async def check_mail(
@@ -1235,6 +1385,26 @@ def build_server(
     ) -> dict[str, Any]:
         """Moves a meeting the user organizes, or an appointment without attendees, to a new time; attendees get the updated invitation. For a repeating meeting, only this occurrence. Someone else's meeting cannot be moved: offer to write to its organizer. Must be allowed in OWA Mail MCP setup, and happens only after the user approves it (in the confirmation window or, if they chose so, in this chat). Returns `done: true` with the new start and end."""
         return await tools.apply_change(ctx, event_id, answer, new_start=new_start, new_end=new_end)
+
+    @mcp.tool(
+        title="Change a meeting",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+    )
+    async def update_meeting(
+        event_id: Annotated[str, Field(description="From list_events.")],
+        subject: Annotated[str | None, Field(description="New subject.")] = None,
+        new_start: Annotated[str | None, Field(description="New start, ISO 8601 in the user's local time.")] = None,
+        new_end: Annotated[str | None, Field(description="New end; by default the meeting keeps its length.")] = None,
+        location: Annotated[str | None, Field(description="New location; an empty string clears it.")] = None,
+        agenda: Annotated[str | None, Field(description="New invitation text, plain text; replaces the old one.")] = None,
+        add_attendees: Annotated[list[str] | None, Field(description="Addresses to invite (from find_people).")] = None,
+        remove_attendees: Annotated[list[str] | None, Field(description="Attendees' addresses to take off the meeting.")] = None,
+        answer: Annotated[ElicitationResult[Confirmation], Resolve(_ask_update)] = None,  # type: ignore[assignment]
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> dict[str, Any]:
+        """Edits a meeting the user organizes, or an appointment: subject, time, location, invitation text, attendees (only what you pass changes). Attendees get the updated invitation, new ones an invitation, removed ones a cancellation. For a repeating meeting, only this occurrence. Someone else's meeting cannot be changed: offer to write to its organizer. Must be allowed in OWA Mail MCP setup, and happens only after the user approves it (in the confirmation window or, if they chose so, in this chat); in the window they may adjust it first (`edited_by_user`). Returns `done: true` and what `changed`."""
+        return await tools.apply_update(ctx, event_id, answer, subject=subject, new_start=new_start, new_end=new_end, location=location,
+                                        agenda=agenda, add_attendees=add_attendees, remove_attendees=remove_attendees)
 
     @mcp.prompt(title="Summarize a conversation")
     def summarize_thread(message_id: str) -> str:

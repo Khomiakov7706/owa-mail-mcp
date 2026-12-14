@@ -26,7 +26,8 @@ from urllib.parse import urlparse
 log = logging.getLogger(__name__)
 
 KEYRING_SERVICE = "owa-mail-mcp"
-CONNECTION_FIELDS = ("backend", "server", "email", "username", "password", "auth_type", "trusted_certificates", "legacy_tls", "proxy")
+CONNECTION_FIELDS = ("backend", "server", "email", "username", "password", "auth_type", "trusted_certificates", "legacy_tls", "proxy",
+                     "calendar_via")
 
 
 def config_dir() -> Path:
@@ -56,6 +57,9 @@ class Settings:
     """`DOMAIN\\login` or `login@company.com`. Defaults to `email`."""
     password: str | None = field(default=None, repr=False)
     auth_type: str = "ntlm"
+    calendar_via: str = "auto"
+    """How meetings are read and changed: `auto` (EWS, and web mail (OWA) while EWS is closed), `ews` or `owa`.
+    Mail always goes through EWS."""
     allow_send: bool = False
     """`send_email` refuses to work unless this is on."""
     calendar_enabled: bool = True
@@ -147,6 +151,7 @@ def _env_overrides() -> dict[str, Any]:
         "OWA_MAIL_BACKEND": "backend", "OWA_MAIL_SERVER": "server", "OWA_MAIL_EMAIL": "email",
         "OWA_MAIL_USERNAME": "username", "OWA_MAIL_PASSWORD": "password", "OWA_MAIL_AUTH": "auth_type",
         "OWA_MAIL_UI_HOST": "ui_host", "OWA_MAIL_PROXY": "proxy", "OWA_MAIL_LANG": "language", "OWA_MAIL_CALENDAR_CONFIRM": "calendar_confirm",
+        "OWA_MAIL_CALENDAR_VIA": "calendar_via",
     }
     for var, name in text.items():
         if env.get(var):
@@ -167,6 +172,8 @@ def _env_overrides() -> dict[str, Any]:
         out["backend"] = out["backend"].lower()
     if "auth_type" in out:
         out["auth_type"] = out["auth_type"].lower()
+    if "calendar_via" in out:
+        out["calendar_via"] = out["calendar_via"].lower()
     return out
 
 

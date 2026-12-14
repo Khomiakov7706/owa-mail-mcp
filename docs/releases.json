@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.13.0",
+      "date": "2026-12-14",
+      "notes": {
+        "ru": ["Встречи работают и через EWS, и через веб-почту OWA: в режиме OWA появился календарь, а в обычном режиме встречи сами переходят на OWA, если EWS закрыт", "Новое: изменение встречи — тема, время, место, текст приглашения, участники. Окно показывает «было → стало»"],
+        "en": ["Meetings work through both EWS and OWA web mail: OWA mode now has the calendar, and in the usual mode meetings switch to OWA by themselves when EWS is closed", "New: edit a meeting — subject, time, location, invitation text, attendees. The window shows before → after"],
+        "zh": ["会议同时支持 EWS 和 OWA 网页邮箱：OWA 模式新增日历；在常规模式下，EWS 关闭时会议会自动改走 OWA", "新增：修改会议——主题、时间、地点、邀请正文、参会人。窗口显示修改前后对比"],
+        "es": ["Las reuniones funcionan por EWS y por el correo web OWA: el modo OWA ya tiene calendario y, en el modo habitual, las reuniones pasan solas a OWA si EWS está cerrado", "Nuevo: editar una reunión — asunto, hora, lugar, texto de la invitación, asistentes. La ventana muestra antes → después"]
+      }
+    },
+    {
       "version": "0.12.1",
       "date": "2026-12-09",
       "notes": {

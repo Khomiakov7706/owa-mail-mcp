@@ -190,6 +190,11 @@ def ews_endpoint(server: str) -> str:
     return f"https://{parsed.netloc}/EWS/Exchange.asmx"
 
 
+class EWSUnavailable(BackendError):
+    """The server answered, but EWS is closed (404, 403, a sign-in page, or dropped requests) while the host is up.
+    The calendar can still work through OWA then."""
+
+
 class CertificateProblem(BackendError):
     """The server's certificate is not trusted by the system or no longer matches the trusted one."""
 
@@ -260,15 +265,18 @@ class EWSBackend:
                     "Ask the user to run `owa-mail-mcp setup` and check the certificate."
                 ) from exc
             if "No valid version headers" in text or "No ServerVersionInfo" in text:
-                raise BackendError(
+                raise EWSUnavailable(
                     "The server answered, but not like Exchange Web Services: check the server address "
                     "(the one you open webmail with) and that EWS is enabled."
                 ) from exc
             status = re.search(r"Code: (\d{3})", text)
             if status:
-                raise BackendError(_http_failure(int(status.group(1)))) from exc
+                code = int(status.group(1))
+                raise (EWSUnavailable if code in (403, 404) else BackendError)(_http_failure(code)) from exc
             raise BackendError(f"Cannot reach Exchange: {text[:300]}. Is the VPN on?") from exc
         except (ConnectionError, TimeoutError) as exc:
+            if _dropped_without_answer(exc):
+                raise EWSUnavailable(f"Exchange dropped the EWS request without an answer ({type(exc).__name__}). Is the VPN on?") from exc
             raise BackendError(f"Cannot reach Exchange ({type(exc).__name__}). Is the VPN on?") from exc
 
     # --- folders -----------------------------------------------------------------------------
@@ -770,6 +778,43 @@ class EWSBackend:
         item.start, item.end = _ews_dt(start), _ews_dt(end)
         invitations = "SendToAllAndSaveCopy" if event.is_meeting else "SendToNone"
         self._call(lambda: item.save(update_fields=["start", "end"], send_meeting_invitations=invitations))
+
+    def update_event(self, event_id: str, *, subject: str | None = None, start: datetime | None = None,
+                     end: datetime | None = None, location: str | None = None, body: str | None = None,
+                     add_attendees: list[str] | None = None, remove_attendees: list[str] | None = None) -> None:
+        item = self._event_item(event_id, extra=("body",))
+        event = self._event(item)
+        if event.is_meeting and not event.is_organizer:
+            raise BackendError("Only the organizer can change this meeting. Offer the user to write to the organizer instead.")
+        fields: list[str] = []
+        if subject is not None:
+            item.subject = subject
+            fields.append("subject")
+        if start is not None and end is not None:
+            item.start, item.end = _ews_dt(start), _ews_dt(end)
+            fields += ["start", "end"]
+        if location is not None:
+            item.location = location or None
+            fields.append("location")
+        if body is not None:
+            item.body = body or None
+            fields.append("body")
+        gone = {x.lower() for x in remove_attendees or []}
+        if add_attendees or gone:
+            def keep(people):
+                return [a for a in people or [] if (getattr(getattr(a, "mailbox", None), "email_address", "") or "").lower() not in gone]
+
+            known = {(getattr(getattr(a, "mailbox", None), "email_address", "") or "").lower()
+                     for a in list(item.required_attendees or []) + list(item.optional_attendees or [])}
+            required = keep(item.required_attendees) + [Attendee(mailbox=Mailbox(email_address=x)) for x in add_attendees or []
+                                                        if x.lower() not in known]
+            item.required_attendees = required or None
+            item.optional_attendees = keep(item.optional_attendees) or None
+            fields += ["required_attendees", "optional_attendees"]
+        if not fields:
+            return
+        invitations = "SendToAllAndSaveCopy" if event.is_meeting or add_attendees else "SendToNone"
+        self._call(lambda: item.save(update_fields=fields, send_meeting_invitations=invitations))
 
     def send(self, message: Outgoing) -> str | None:
         a = self.account

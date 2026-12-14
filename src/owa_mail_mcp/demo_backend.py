@@ -301,6 +301,32 @@ class DemoBackend:
                     e.start, e.end = start, end
             self.calendar_log.append(("moved", event_id))
 
+    def update_event(self, event_id: str, *, subject: str | None = None, start: datetime | None = None,
+                     end: datetime | None = None, location: str | None = None, body: str | None = None,
+                     add_attendees: list[str] | None = None, remove_attendees: list[str] | None = None) -> None:
+        event = self.get_event(event_id)
+        if event.is_meeting and not event.is_organizer:
+            raise BackendError("Only the organizer can change this meeting. Offer the user to write to the organizer instead.")
+        gone = {x.lower() for x in remove_attendees or []}
+        with self._lock:
+            for e in self.events:
+                if e.id != event_id:
+                    continue
+                if subject is not None:
+                    e.subject = subject
+                if start is not None and end is not None:
+                    e.start, e.end = start, end
+                if location is not None:
+                    e.location = location
+                if add_attendees or gone:
+                    known = {(p.email or "").lower() for p in e.attendees}
+                    e.attendees = [p for p in e.attendees if (p.email or "").lower() not in gone] + [
+                        _by_email.get(x.lower(), Person(name=None, email=x)) for x in add_attendees or [] if x.lower() not in known]
+                    e.is_meeting = bool(e.attendees)
+            if body is not None:
+                self.details.setdefault(event_id, {"optional": []})["agenda"] = body
+            self.calendar_log.append(("updated", event_id))
+
 
 def _person_matches(person: Person | None, needle: str) -> bool:
     if person is None:

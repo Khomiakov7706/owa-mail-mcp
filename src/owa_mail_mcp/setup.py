@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -249,11 +250,23 @@ class SetupApp:
         if not cert.trusted_by_system and not pinned:
             return 200, {"ok": False, "stage": "certificate", "certificate": cert.to_dict(), "previous_fingerprint": None}
 
+        note = None
         try:
             backend = self._factory(settings)
             me = backend.whoami()
-            unread = backend.unread_count()
-            latest = backend.search(SearchQuery(folder="inbox", limit=3)).messages
+            try:
+                unread = backend.unread_count()
+                latest = backend.search(SearchQuery(folder="inbox", limit=3)).messages
+            except BackendError as exc:
+                # EWS closed: meetings can still work through web mail (OWA).
+                if getattr(backend, "calendar_route", None) is None or settings.calendar_via == "ews" \
+                        or type(exc).__name__ != "EWSUnavailable":
+                    raise
+                from .when import now
+
+                moment = now()
+                backend.list_events(moment, moment + timedelta(days=1), 1)
+                unread, latest, note = None, [], t("msg.owa_only", lang)
         except AuthenticationError:
             return 200, {"ok": False, "stage": "auth", "error": t("msg.auth_failed", lang)}
         except BackendError as exc:
@@ -262,6 +275,7 @@ class SetupApp:
             return 200, {"ok": False, "stage": "exchange", "error": f"{type(exc).__name__}: {exc}", "diagnosis": self._diagnose(settings, lang)}
         return 200, {
             "ok": True,
+            "note": note,
             "me": me.to_dict(),
             "unread": unread,
             "latest": [

@@ -1,4 +1,5 @@
-"""What the MCP tools need from a mailbox. `EWSBackend` talks to Exchange, `DemoBackend` is in memory.
+"""What the MCP tools need from a mailbox. `EWSBackend` talks to Exchange (meetings also through OWA, see
+`owa_backend.CalendarRouter`), `DemoBackend` is in memory.
 
 Backends are synchronous (exchangelib is); the server runs them in worker threads.
 """
@@ -130,6 +131,13 @@ class MailBackend(Protocol):
 
     def reschedule_event(self, event_id: str, start: datetime, end: datetime) -> None:
         """Moves the event; for a meeting the attendees get the updated invitation. Organizer only."""
+        ...
+
+    def update_event(self, event_id: str, *, subject: str | None = None, start: datetime | None = None,
+                     end: datetime | None = None, location: str | None = None, body: str | None = None,
+                     add_attendees: list[str] | None = None, remove_attendees: list[str] | None = None) -> None:
+        """Changes what is given (None = unchanged; start and end together); attendees get the updated invitation,
+        added ones a new invitation, removed ones a cancellation. Organizer only."""
         ...
 
     # --- organizing ---------------------------------------------------------------------------
