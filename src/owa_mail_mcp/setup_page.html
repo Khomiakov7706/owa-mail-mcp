@@ -422,7 +422,8 @@ async function runTest() {
     $("save").disabled = false;
     showResult(el("div", { class: "result ok" },
       T("connected", { who: r.me.name ? r.me.name + " " : "", email: r.me.email, unread: r.unread ?? "?" }),
-      r.latest.length ? el("ul", {}, r.latest.map(m => el("li", {}, `${m.from}: ${m.subject}`))) : null));
+      r.latest.length ? el("ul", {}, r.latest.map(m => el("li", {}, `${m.from}: ${m.subject}`))) : null,
+      r.note ? el("div", {}, r.note) : null));
   } else if (r.stage === "certificate") {
     showResult(certCard(r, form));
   } else if (r.stage === "legacy_tls") {

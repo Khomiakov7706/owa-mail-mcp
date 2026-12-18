@@ -14,8 +14,12 @@ The session: a GET of /owa/ with Windows sign-in (NTLM) or Basic, after which Ex
 expires (HTTP 440/449, or a redirect to the sign-in page) the session signs in again once.
 
 This version reads and searches mail, sends (new messages, replies, forwards, with attachments), saves
-drafts and organizes (read/unread, flags, categories, moving). The calendar answers that it is not
-available in OWA mode yet.
+drafts, organizes (read/unread, flags, categories, moving) and works with the calendar in full (read,
+create, change, move, cancel).
+
+`CalendarRouter` serves the EWS mode: mail through EWS, meetings through EWS while it works and
+through OWA when EWS is closed (or always one of them, by the `calendar_via` setting). Event ids are
+Exchange item ids in both, so an event found one way can be changed the other.
 """
 
 from __future__ import annotations
@@ -36,7 +40,7 @@ from .attachments import MAX_BYTES
 from .backend import AttachmentData, AuthenticationError, BackendError, FolderScope, SearchQuery, SearchResult, pick_attachment
 from .config import Settings
 from .models import Event, Message, MessageSummary, Outgoing, Person
-from .text import html_to_text, normalize_whitespace, preview
+from .text import find_join_url, html_to_text, normalize_whitespace, preview
 from .tls import PinningAdapter, apply_transport_settings, host_port
 
 log = logging.getLogger(__name__)
@@ -502,6 +506,8 @@ class OwaBackend:
         """The server takes the additional item fields we ask for; off after it refused them once."""
         self._aqs_ok = True
         """The server runs AQS searches (QueryString); off after it refused one."""
+        self._field_style: str | None = None
+        """How UpdateItem names fields on this server (`short` or `prefixed`), once one worked."""
 
     @property
     def session(self) -> OwaSession:
@@ -1053,16 +1059,16 @@ class OwaBackend:
         for item_id, item in found.items():
             updates = []
             if read is not None:
-                updates.append(_set_field("IsRead", {"IsRead": read}))
+                updates.append(_set_message_field("IsRead", {"IsRead": read}))
             if flag is not None:
-                updates.append(_set_field("Flag", {"Flag": {"__type": _t("FlagType"), "FlagStatus": _FLAGS[flag]}}))
+                updates.append(_set_message_field("Flag", {"Flag": {"__type": _t("FlagType"), "FlagStatus": _FLAGS[flag]}}))
             if add_categories or remove_categories:
                 current = list(item.get("Categories") or [])
                 drop = {c.lower() for c in remove_categories}
                 wanted = [c for c in current if c.lower() not in drop]
                 wanted += [c for c in add_categories if c.lower() not in {w.lower() for w in wanted}]
                 if wanted:
-                    updates.append(_set_field("Categories", {"Categories": wanted}))
+                    updates.append(_set_message_field("Categories", {"Categories": wanted}))
                 else:
                     updates.append({"__type": _t("DeleteItemField"), "Path": _field("Categories")})
             if updates:
@@ -1114,36 +1120,170 @@ class OwaBackend:
                     new_ids.append(item_id)
         return path, new_ids
 
-    # --- not yet in OWA mode -----------------------------------------------------------------------
+    # --- MailBackend: calendar ------------------------------------------------------------------
 
-    @staticmethod
-    def _not_yet(what: str):
-        raise BackendError(
-            f"{what} is not available yet when the mailbox is connected through web mail (OWA mode): this version reads, "
-            "searches, sends and organizes mail. Tell the user; they can do it in Outlook or web mail."
+    def _calendar_call(self, action: str, body: dict) -> dict:
+        try:
+            return self._session.call(action, body)
+        except OwaCallFailed as exc:
+            if exc.code in ("ErrorItemNotFound", "ErrorInvalidIdMalformed", "ErrorInvalidIdNotAnItemAttachmentId"):
+                raise BackendError("No calendar event with this event_id. Take ids from list_events.") from None
+            raise
+
+    def _event_item(self, event_id: str, *, body: bool = False) -> dict:
+        answer = self._calendar_call("GetItem", {"ItemShape": _item_shape("AllProperties", body_type="Text" if body else None),
+                                                 "ItemIds": [_item_ref(event_id)]})
+        items = answer.get("Items") or []
+        if not items or "CalendarItem" not in str(items[0].get("__type") or "CalendarItem"):
+            raise BackendError("No calendar event with this event_id. Take ids from list_events.")
+        return items[0]
+
+    def _event(self, item: dict) -> Event:
+        me = (self._settings.email or "").lower()
+        organizer = _person(item.get("Organizer"))
+        attendees = [p for p in _people(item.get("RequiredAttendees")) + _people(item.get("OptionalAttendees"))
+                     if (p.email or "").lower() != me]
+        response = item.get("MyResponseType")
+        listed = bool(attendees) or bool(item.get("DisplayTo")) or bool(item.get("DisplayCc"))
+        is_meeting = bool(item.get("IsMeeting")) and listed
+        is_organizer = not is_meeting or response == "Organizer" or bool(organizer and (organizer.email or "").lower() == me)
+        return Event(
+            id=_id(item.get("ItemId")) or "", subject=item.get("Subject") or "", start=_when(item.get("Start")),
+            end=_when(item.get("End")), is_all_day=bool(item.get("IsAllDayEvent")), location=_location(item),
+            organizer=organizer, is_organizer=is_organizer, attendees=attendees, is_meeting=is_meeting,
+            kind={"Occurrence": "occurrence", "Exception": "exception"}.get(item.get("CalendarItemType") or "", "single"),
+            is_cancelled=bool(item.get("IsCancelled")), my_response=response or None,
+            show_as=item.get("LegacyFreeBusyStatus") or "Busy",
         )
 
     def list_events(self, start: datetime, end: datetime, limit: int) -> list[Event]:
-        self._not_yet("The calendar")
+        answer = self._session.call("FindItem", {
+            "ItemShape": _item_shape("AllProperties"),
+            "ParentFolderIds": [{"__type": _t("DistinguishedFolderId"), "Id": "calendar"}],
+            "Traversal": "Shallow",
+            "Paging": {"__type": _t("CalendarPageView"), "StartDate": _utc(start), "EndDate": _utc(end),
+                       "MaxEntriesReturned": max(limit, 1)},
+        })
+        found = [i for i in (_get(_get(answer, "RootFolder", default={}), "Items", default=[]) or []) if isinstance(i, dict)]
+        # FindItem leaves the attendees out: fetch them for the meetings, in batches.
+        meetings = [_id(i.get("ItemId")) for i in found if i.get("IsMeeting") and _id(i.get("ItemId"))]
+        full: dict[str, dict] = {}
+        for n in range(0, len(meetings), 50):
+            answer = self._session.call("GetItem", {"ItemShape": _item_shape("AllProperties"),
+                                                    "ItemIds": [_item_ref(x) for x in meetings[n:n + 50]]})
+            for message in answer.get("_all") or [answer]:
+                for item in message.get("Items") or []:
+                    full[_id(item.get("ItemId")) or ""] = item
+        events = [self._event({**item, **full.get(_id(item.get("ItemId")) or "", {})}) for item in found]
+        events.sort(key=lambda e: e.start or start)
+        return events[:limit]
 
     def get_event(self, event_id: str) -> Event:
-        self._not_yet("The calendar")
+        return self._event(self._event_item(event_id))
 
-    def cancel_event(self, event_id: str, message: str) -> str:
-        self._not_yet("The calendar")
+    def event_details(self, event_id: str) -> dict:
+        item = self._event_item(event_id, body=True)
+        event = self._event(item)
+        me = (self._settings.email or "").lower()
+        attendees = []
+        for role, key in (("required", "RequiredAttendees"), ("optional", "OptionalAttendees")):
+            for entry in item.get(key) or []:
+                person = _person(entry)
+                if person is None:
+                    continue
+                attendees.append({"name": person.name, "email": person.email, "role": role,
+                                  "response": _RESPONSES.get(entry.get("ResponseType") or "Unknown", "not_responded"),
+                                  **({"is_you": True} if (person.email or "").lower() == me else {})})
+        raw = str((item.get("Body") or {}).get("Value") or "") if isinstance(item.get("Body"), dict) else str(item.get("Body") or "")
+        return {"event": event, "agenda": _body_text(item.get("Body")), "attendees": attendees,
+                "join_url": find_join_url(raw + "\n" + event.location)}
+
+    def free_busy(self, emails: list[str], start: datetime, end: datetime) -> dict:
+        # OWA's availability call is internal and differs between versions: other people's free/busy is unknown here.
+        return {e: None for e in emails}
 
     def create_event(self, subject: str, start: datetime, end: datetime, attendees: list[str], location: str, body: str,
                      optional: list[str] | None = None) -> Event:
-        self._not_yet("The calendar")
+        optional = list(optional or [])
+        item: dict[str, Any] = {"__type": _t("CalendarItem"), "Subject": subject, "Start": _utc(start), "End": _utc(end)}
+        if location:
+            item["Location"] = location
+        if body:
+            item["Body"] = _text_body(body)
+        if attendees:
+            item["RequiredAttendees"] = [_attendee(x) for x in attendees]
+        if optional:
+            item["OptionalAttendees"] = [_attendee(x) for x in optional]
+        answer = self._session.call("CreateItem", {
+            "Items": [item],
+            "SavedItemFolderId": {"__type": _t("TargetFolderId"), "BaseFolderId": {"__type": _t("DistinguishedFolderId"), "Id": "calendar"}},
+            "SendMeetingInvitations": "SendToAllAndSaveCopy" if attendees or optional else "SendToNone",
+        })
+        new_id = _id(((answer.get("Items") or [{}])[0] or {}).get("ItemId"))
+        if not new_id:
+            raise BackendError("Web mail created the meeting but did not return its id. Check the calendar with list_events.")
+        return self.get_event(new_id)
 
-    def event_details(self, event_id: str) -> dict:
-        self._not_yet("The calendar")
-
-    def free_busy(self, emails: list[str], start: datetime, end: datetime) -> dict:
-        self._not_yet("The calendar")
+    def cancel_event(self, event_id: str, message: str) -> str:
+        item = self._event_item(event_id)
+        event = self._event(item)
+        ref = _item_ref(event_id, (item.get("ItemId") or {}).get("ChangeKey"))
+        if not event.is_meeting:
+            self._calendar_call("DeleteItem", {"ItemIds": [ref], "DeleteType": "MoveToDeletedItems", "SendMeetingCancellations": "SendToNone"})
+            return "deleted"
+        kind, outcome = ("CancelCalendarItem", "cancelled") if event.is_organizer else ("DeclineItem", "declined")
+        answer: dict[str, Any] = {"__type": _t(kind), "ReferenceItemId": ref}
+        if message:
+            answer["NewBodyContent" if kind == "CancelCalendarItem" else "Body"] = _text_body(message)
+        self._calendar_call("CreateItem", {"Items": [answer], "MessageDisposition": "SendAndSaveCopy"})
+        return outcome
 
     def reschedule_event(self, event_id: str, start: datetime, end: datetime) -> None:
-        self._not_yet("The calendar")
+        self.update_event(event_id, start=start, end=end)
+
+    def update_event(self, event_id: str, *, subject: str | None = None, start: datetime | None = None,
+                     end: datetime | None = None, location: str | None = None, body: str | None = None,
+                     add_attendees: list[str] | None = None, remove_attendees: list[str] | None = None) -> None:
+        item = self._event_item(event_id)
+        event = self._event(item)
+        if event.is_meeting and not event.is_organizer:
+            raise BackendError("Only the organizer can change this meeting. Offer the user to write to the organizer instead.")
+        values: dict[str, Any] = {}
+        if subject is not None:
+            values["Subject"] = subject
+        if start is not None and end is not None:
+            values["Start"], values["End"] = _utc(start), _utc(end)
+        if location is not None:
+            values["Location"] = location
+        if body is not None:
+            values["Body"] = _text_body(body)
+        gone = {x.lower() for x in remove_attendees or []}
+        if add_attendees or gone:
+            required = [p.email for p in _people(item.get("RequiredAttendees")) if p.email]
+            optional = [p.email for p in _people(item.get("OptionalAttendees")) if p.email]
+            known = {x.lower() for x in required + optional}
+            required = [x for x in required if x.lower() not in gone] + [x for x in add_attendees or [] if x.lower() not in known]
+            values["RequiredAttendees"] = [_attendee(x) for x in required]
+            values["OptionalAttendees"] = [_attendee(x) for x in optional if x.lower() not in gone]
+        if not values:
+            return
+        notify = "SendToAllAndSaveCopy" if event.is_meeting or add_attendees else "SendToNone"
+        ref = _item_ref(event_id, (item.get("ItemId") or {}).get("ChangeKey"))
+        # Field names in UpdateItem: short ("Start") in the builds seen so far, "calendar:Start" in others.
+        styles = [self._field_style] if self._field_style else ["short", "prefixed"]
+        for n, style in enumerate(styles):
+            try:
+                self._calendar_call("UpdateItem", {
+                    "ItemChanges": [{"__type": _t("ItemChange"), "ItemId": ref,
+                                     "Updates": [_set_field(name, value, style) for name, value in values.items()]}],
+                    "ConflictResolution": "AlwaysOverwrite", "MessageDisposition": "SaveOnly",
+                    "SendCalendarInvitationsOrCancellations": notify,
+                })
+                self._field_style = style
+                return
+            except OwaCallFailed as exc:
+                if n == len(styles) - 1 or not _schema_problem(exc):
+                    raise
 
 
 _FLAGS = {"flagged": "Flagged", "complete": "Complete", "none": "NotFlagged"}
@@ -1172,7 +1312,7 @@ def _target(folder: str) -> dict:
     return {"__type": _t("TargetFolderId"), "BaseFolderId": _folder_id(folder)}
 
 
-def _set_field(uri: str, values: dict) -> dict:
+def _set_message_field(uri: str, values: dict) -> dict:
     return {"__type": _t("SetItemField"), "Path": _field(uri), "Item": {"__type": _t("Message"), **values}}
 
 
@@ -1203,3 +1343,131 @@ def _local_match(item: dict, query: SearchQuery) -> bool:
     if query.text and not all(word in text for word in query.text.lower().split()):
         return False
     return True
+
+
+# --- calendar helpers -------------------------------------------------------------------------------
+
+_RESPONSES = {"Accept": "accepted", "Tentative": "tentative", "Decline": "declined", "Organizer": "organizer",
+              "NoResponseReceived": "not_responded", "Unknown": "not_responded"}
+_PREFIXED = {"Subject": "item:Subject", "Body": "item:Body", "Start": "calendar:Start", "End": "calendar:End",
+             "Location": "calendar:Location", "RequiredAttendees": "calendar:RequiredAttendees",
+             "OptionalAttendees": "calendar:OptionalAttendees"}
+
+
+def _utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _item_ref(item_id: str, change_key: str | None = None) -> dict:
+    out = {"__type": _t("ItemId"), "Id": item_id}
+    if change_key:
+        out["ChangeKey"] = change_key
+    return out
+
+
+def _text_body(text: str) -> dict:
+    return {"__type": _t("BodyContentType"), "BodyType": "Text", "Value": text}
+
+
+def _attendee(address: str) -> dict:
+    return {"__type": _t("AttendeeType"),
+            "Mailbox": {"__type": _t("EmailAddress"), "EmailAddress": address, "RoutingType": "SMTP", "MailboxType": "Mailbox"}}
+
+
+def _location(item: dict) -> str:
+    value = item.get("Location")
+    if isinstance(value, dict):
+        value = value.get("DisplayName") or ""
+    if not value and isinstance(item.get("EnhancedLocation"), dict):
+        value = item["EnhancedLocation"].get("DisplayName") or ""
+    return str(value or "")
+
+
+def _set_field(name: str, value: Any, style: str) -> dict:
+    return {"__type": _t("SetItemField"), "Path": _field(name if style == "short" else _PREFIXED[name]),
+            "Item": {"__type": _t("CalendarItem"), name: value}}
+
+
+def _schema_problem(exc: OwaCallFailed) -> bool:
+    """The server did not understand how a field was named."""
+    text = str(exc).lower()
+    return exc.status in (400, 500) or "deserializ" in text or ("invalid" in text and ("property" in text or "path" in text))
+
+
+# --- EWS mode: meetings through EWS or OWA -----------------------------------------------------------
+
+_CALENDAR = ("list_events", "get_event", "event_details", "free_busy", "create_event", "cancel_event",
+             "reschedule_event", "update_event")
+_RETRY_EWS_AFTER = 15 * 60
+
+
+class CalendarRouter:
+    """Mail through EWS; meetings through EWS or OWA.
+
+    `calendar_via`: `auto` (EWS, and OWA while EWS is closed; EWS is tried again every 15 minutes), `ews` or `owa`.
+    """
+
+    def __init__(self, settings: Settings, ews: Any, owa_factory: Callable[[Settings], Any] | None = None) -> None:
+        self._settings = settings
+        self._ews = ews
+        self._owa_factory = owa_factory or OwaBackend
+        self._owa: Any = None
+        self._owa_since: float | None = None
+        self._lock = threading.Lock()
+        self.mode = (settings.calendar_via or "auto").lower()
+
+    @property
+    def name(self) -> str:
+        return "ews+owa" if self.calendar_route == "owa" else "ews"
+
+    @property
+    def calendar_route(self) -> str:
+        """Where meetings go right now: `ews` or `owa`."""
+        if self.mode in ("ews", "owa"):
+            return self.mode
+        return "owa" if self._owa_since is not None and time.monotonic() - self._owa_since < _RETRY_EWS_AFTER else "ews"
+
+    def owa(self) -> Any:
+        with self._lock:
+            if self._owa is None:
+                self._owa = self._owa_factory(self._settings)
+            return self._owa
+
+    def _calendar(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        from .ews_backend import EWSUnavailable
+
+        if self.calendar_route == "owa":
+            return getattr(self.owa(), method)(*args, **kwargs)
+        try:
+            result = getattr(self._ews, method)(*args, **kwargs)
+        except EWSUnavailable as exc:
+            if self.mode == "ews":
+                raise
+            try:
+                result = getattr(self.owa(), method)(*args, **kwargs)
+            except AuthenticationError:
+                raise
+            except BackendError as owa_exc:
+                if "Cannot reach" in str(owa_exc) or "HTTP 404" in str(owa_exc):
+                    raise exc from None  # web mail is not there either: the EWS answer explains more
+                raise
+            log.info("EWS is closed (%s); meetings go through OWA", exc)
+            self._owa_since = time.monotonic()
+            return result
+        self._owa_since = None
+        return result
+
+    def whoami(self) -> Person:
+        from .ews_backend import EWSUnavailable
+
+        try:
+            return self._ews.whoami()
+        except EWSUnavailable:
+            if self.mode == "ews":
+                raise
+            return Person(email=self._settings.email, name=None)
+
+    def __getattr__(self, item: str) -> Any:
+        if item in _CALENDAR:
+            return lambda *args, **kwargs: self._calendar(item, *args, **kwargs)
+        return getattr(self._ews, item)

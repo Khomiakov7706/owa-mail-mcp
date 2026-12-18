@@ -441,12 +441,6 @@ def test_move_to_a_folder_by_path_and_by_word(owa):
         b.move_messages(["msg-3"], "Нет такой")
 
 
-def test_calendar_is_not_available_yet(owa):
-    from datetime import datetime, timezone
-
-    with pytest.raises(BackendError, match="not available yet"):
-        _backend(*owa).list_events(datetime.now(timezone.utc), datetime.now(timezone.utc), 10)
-
 
 def test_make_backend_and_setup_map_owa(tmp_path, monkeypatch):
     from owa_mail_mcp.__main__ import make_backend

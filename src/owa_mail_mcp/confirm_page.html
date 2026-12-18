@@ -187,6 +187,9 @@ function meetingEditor(item, draft) {
   };
   const fields = a.kind === "reschedule"
     ? [...field("new_start", T("field_start"), "datetime-local"), ...field("new_end", T("field_end"), "datetime-local")]
+    : a.kind === "update"
+    ? [...field("subject", T("field_subject")), ...field("new_start", T("field_start"), "datetime-local"),
+       ...field("new_end", T("field_end"), "datetime-local"), ...field("location", T("location")), ...field("agenda", T("field_agenda"), "area")]
     : [...field("subject", T("field_subject")), ...field("start", T("field_start"), "datetime-local"), ...field("end", T("field_end"), "datetime-local"),
        ...field("location", T("location")), ...field("attendees", T("attendees")), ...field("optional_attendees", T("optional_attendees")),
        ...field("note", T("field_agenda"), "area")];
@@ -208,21 +211,32 @@ function actionCard(item) {
     if (errors.has(item.id)) card.append(el("div", { class: "err" }, errors.get(item.id)));
     return card;
   }
+  const ch = a.changes || {};
+  const moved = (a.kind === "reschedule" || a.kind === "update") && a.new_start;
+  const row = (key, value, cls) => el("div", { class: "row" }, el("div", { class: "k" }, T(key)), el("div", { class: cls || "" }, value));
   const card = el("div", { class: "card pending" },
     head,
     el("div", {},
-      el("div", { class: "row" }, el("div", { class: "k" }, T("meeting")), el("div", { class: "subject" }, ev.subject)),
+      el("div", { class: "row" }, el("div", { class: "k" }, T("meeting")), el("div", { class: ch.subject ? "subject old" : "subject" }, ev.subject)),
+      ch.subject ? row("new_subject", ch.subject, "subject new") : null,
       el("div", { class: "row" }, el("div", { class: "k" }, T("when")),
-        el("div", { class: a.kind === "reschedule" ? "old" : "" }, span(ev.start, ev.end))),
-      a.kind === "reschedule" ? el("div", { class: "row" }, el("div", { class: "k" }, T("new_time")), el("div", { class: "new" }, span(a.new_start, a.new_end))) : null,
-      ev.location ? el("div", { class: "row" }, el("div", { class: "k" }, T("location")), el("div", {}, ev.location)) : null,
+        el("div", { class: moved ? "old" : "" }, span(ev.start, ev.end))),
+      moved ? row("new_time", span(a.new_start, a.new_end), "new") : null,
+      ev.location ? row("location", ev.location, "location" in ch ? "old" : "") : null,
+      "location" in ch ? row("new_location", ch.location || "—", "new") : null,
       ev.organizer && !ev.i_am_organizer ? el("div", { class: "row" }, el("div", { class: "k" }, T("organizer")), el("div", {}, ev.organizer.name || ev.organizer.email)) : null,
       people.length ? el("div", { class: "row" }, el("div", { class: "k" }, T("attendees")), chips(people, item.external)) : null,
       optional.length ? el("div", { class: "row" }, el("div", { class: "k" }, T("optional_attendees")), chips(optional, item.external)) : null,
+      (ch.add_attendees || []).length ? el("div", { class: "row" }, el("div", { class: "k" }, T("add_attendees")), chips(ch.add_attendees, item.external)) : null,
+      (ch.remove_attendees || []).length ? el("div", { class: "row" }, el("div", { class: "k" }, T("remove_attendees")), chips(ch.remove_attendees, item.external)) : null,
+      "agenda" in ch ? el("label", {}, T("new_agenda")) : null,
+      "agenda" in ch ? el("pre", { class: "body" }, ch.agenda || "—") : null,
       a.note ? el("pre", { class: "body" }, a.note) : null));
   const notes = [
     ...(a.kind === "cancel" ? [T("notify_cancel")] : a.kind === "decline" ? [T("notify_decline")]
-        : a.kind === "reschedule" && people.length ? [T("notify_reschedule")] : a.kind === "create" && people.length + optional.length ? [T("notify_create")] : []),
+        : a.kind === "reschedule" && people.length ? [T("notify_reschedule")] : a.kind === "create" && people.length + optional.length ? [T("notify_create")]
+        : a.kind === "update" && people.length + (ch.add_attendees || []).length ? [T("notify_update")] : []),
+    ...((ch.remove_attendees || []).length ? [T("notify_removed")] : []),
     ...(item.external.length ? [T("external_count", { n: item.external.length })] : []),
     ...(ev.repeats ? [T("only_occurrence")] : []),
   ];
@@ -230,12 +244,15 @@ function actionCard(item) {
   const startEdit = () => {
     startEditing(item, a.kind === "reschedule"
       ? { new_start: localInput(a.new_start), new_end: localInput(a.new_end) }
+      : a.kind === "update"
+      ? { subject: ch.subject || ev.subject, new_start: localInput(a.new_start || ev.start), new_end: localInput(a.new_end || ev.end),
+          location: "location" in ch ? ch.location : (ev.location || ""), agenda: ch.agenda || "" }
       : { subject: ev.subject, start: localInput(ev.start), end: localInput(ev.end), location: ev.location || "",
           attendees: people.join(", "), optional_attendees: optional.join(", "), note: a.note || "" });
   };
   card.append(el("div", { class: "actions" },
     approveButton(item.id, T("do_" + a.kind), () => decide(item.id, "approve")),
-    a.kind === "create" || a.kind === "reschedule" ? el("button", { onclick: startEdit }, T("edit")) : null,
+    a.kind === "create" || a.kind === "reschedule" || a.kind === "update" ? el("button", { onclick: startEdit }, T("edit")) : null,
     el("button", { onclick: () => decide(item.id, "reject") }, T("dont_change"))));
   if (errors.has(item.id)) card.append(el("div", { class: "err" }, errors.get(item.id)));
   return card;
@@ -308,7 +325,7 @@ function historyRow(item) {
     const status = item.status === "sent" ? T("done_" + a.kind) + (item.via === "chat" ? " · " + T("status_sent_chat") : "")
       : I18N["confirm.action_" + item.status] || I18N["confirm.status_" + item.status] || item.status;
     return el("div", { class: "card done" },
-      el("div", { class: "ell" }, el("span", { class: "subject" }, a.event.subject), " · ", span(a.new_start || a.event.start, a.new_end || a.event.end), item.edited ? T("edited_suffix") : ""),
+      el("div", { class: "ell" }, el("span", { class: "subject" }, (a.changes && a.changes.subject) || a.event.subject), " · ", span(a.new_start || a.event.start, a.new_end || a.event.end), item.edited ? T("edited_suffix") : ""),
       el("div", { class: "s " + item.status }, status, item.error ? `: ${item.error}` : ""));
   }
   const m = item.message;

@@ -32,8 +32,11 @@ def make_backend(settings: Settings) -> MailBackend:
         return DemoBackend()
     if settings.backend == "ews":
         from .ews_backend import EWSBackend
+        from .owa_backend import CalendarRouter
 
-        return EWSBackend(settings)
+        if settings.calendar_via not in ("auto", "ews", "owa"):
+            raise BackendError(f"Unknown calendar_via {settings.calendar_via!r}: use auto, ews or owa.")
+        return CalendarRouter(settings, EWSBackend(settings))
     if settings.backend == "owa":
         from .owa_backend import OwaBackend
 

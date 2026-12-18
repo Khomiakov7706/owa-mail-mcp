@@ -1,13 +1,23 @@
 {
   "releases": [
     {
-      "version": "0.13.0",
-      "date": "2026-12-09",
+      "version": "0.14.0",
+      "date": "2026-12-18",
       "notes": {
         "ru": ["Режим OWA: отправка писем — новых, ответов и пересылки, с вложениями; как и раньше, только после подтверждения в окне", "Режим OWA: черновики, прочитано/непрочитано, флаги, категории и перенос писем в папки"],
         "en": ["OWA mode: sending email — new messages, replies and forwards, with attachments; as before, only after you confirm in the window", "OWA mode: drafts, read/unread, flags, categories and moving messages to folders"],
         "zh": ["OWA 模式：发送邮件——新邮件、回复和转发，可带附件；与以前一样，需在窗口中确认后才发送", "OWA 模式：草稿、已读/未读、标记、类别以及将邮件移到文件夹"],
         "es": ["Modo OWA: envío de correo — mensajes nuevos, respuestas y reenvíos, con adjuntos; como antes, solo después de confirmar en la ventana", "Modo OWA: borradores, leído/no leído, marcas, categorías y mover mensajes a carpetas"]
+      }
+    },
+    {
+      "version": "0.13.0",
+      "date": "2026-12-14",
+      "notes": {
+        "ru": ["Встречи работают и через EWS, и через веб-почту OWA: в режиме OWA появился календарь, а в обычном режиме встречи сами переходят на OWA, если EWS закрыт", "Новое: изменение встречи — тема, время, место, текст приглашения, участники. Окно показывает «было → стало»"],
+        "en": ["Meetings work through both EWS and OWA web mail: OWA mode now has the calendar, and in the usual mode meetings switch to OWA by themselves when EWS is closed", "New: edit a meeting — subject, time, location, invitation text, attendees. The window shows before → after"],
+        "zh": ["会议同时支持 EWS 和 OWA 网页邮箱：OWA 模式新增日历；在常规模式下，EWS 关闭时会议会自动改走 OWA", "新增：修改会议——主题、时间、地点、邀请正文、参会人。窗口显示修改前后对比"],
+        "es": ["Las reuniones funcionan por EWS y por el correo web OWA: el modo OWA ya tiene calendario y, en el modo habitual, las reuniones pasan solas a OWA si EWS está cerrado", "Nuevo: editar una reunión — asunto, hora, lugar, texto de la invitación, asistentes. La ventana muestra antes → después"]
       }
     },
     {
